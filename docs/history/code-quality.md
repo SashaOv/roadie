@@ -1537,28 +1537,3 @@ CI run (decision 13).
 - Tracked Python files total 6,883 lines in `src/roadie` and
   12,348 in `tests`. Local acceptance evidence is in
   `/tmp/onespec-cq8/accept-final.txt`.
-
-## Backlog
-- Niva, when it upgrades Roadie past CQ3: import the process helpers and
-  `cargo_executable` from `roadie.build`, and run `gh` through `Command`
-  instead of passing a step to `_gh_json`. Its `ContractFuzz` calls
-  `self._check_cmd(completed)`, which CQ3 removed. Either Roadie gives
-  `Command` a public exit check, or `ContractFuzz` raises its own failure.
-- Resume Windows tests: fix `test_ctrl_c_stops_a_requested_service_that_outlives_it`
-  on a Windows machine (CI's Python 3.15.2 worker crashed with
-  `keyboard-interrupt`; `87311d1` holds the unverified start), then restore
-  `windows-latest` to CI's matrix.
-
-- Share one JUnit reader between `Pytest` and Niva's `ContractFuzz`, after
-  the naming and aggregation differences are settled (7).
-- Niva, when it upgrades Roadie past CQ8: mark its steps' attributes
-  `Attribute[...]` and declare their other fields, about 29 steps
-  including `jammer/ops/jammer_build/steps.py:77`'s
-  `files: Files = field(init=False)`.
-- Niva, when it upgrades Roadie past CQ6: drop its three environment-file
-  readers (`forge/forge/build_box.py`, `forge/forge/environment.py`,
-  `jammer/ops/pulumi_util.py`), since steps then read the run's values from
-  `os.environ`, and change any `report` or `serve` override to take `run`.
-- Niva, in its own change spec: declare helper-code and Node inputs (3);
-  compose Jammer's process and storage owners (9); one workspace-version
-  reader (10); distinct mypy cache directories from one helper (H5).
