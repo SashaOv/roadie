@@ -154,8 +154,8 @@ can each be requested only once per run; request one of them`.
   another option it fails with `--summary takes only a report path`. See
   [Run report](#run-report).
 - `--enforce`: build every step, reusing none, tracing each program a
-  step runs through `_cmd`, and fail on files a step reads but does not
-  declare. See [Enforcing declared inputs](#enforcing-declared-inputs).
+  step runs through `_cmd` or `Command.run`, and fail on files a step
+  reads but does not declare. See [Enforcing declared inputs](#enforcing-declared-inputs).
   With `--dry` it fails with `--enforce does not apply to --dry`, and
   with `--clean` it fails with `--enforce does not apply to --clean`,
   before anything runs. Before the lock is taken it fails with
@@ -628,11 +628,12 @@ failed run and a dry run print none.
 
 `roadie --enforce [result]` on Linux builds the whole plan, reusing
 nothing: a reusable step builds and records as usual. Each program a
-step runs through `_cmd` runs as `strace -f -qq -xx -y --seccomp-bpf
---kill-on-exit -e trace=open,openat,openat2 -e status=successful -o
-<log> <program> <arguments>`. The log is a temporary file, deleted
-once it is read, also when the step fails or is interrupted. Services
-(`_start_cmd`) and reads by Roadie's own process are not traced.
+step runs through `_cmd` or `Command.run` runs as `strace -f -qq -xx -y
+--seccomp-bpf --kill-on-exit -e trace=open,openat,openat2 -e
+status=successful -o <log> <program> <arguments>`. The log is a
+temporary file, deleted once it is read, also when the step fails or is
+interrupted. Services (`_start_cmd`, `Command.start`) and reads by
+Roadie's own process are not traced.
 
 The program reads a file when the log has an open of it without
 `O_WRONLY`, and the file is a regular file inside the project root
