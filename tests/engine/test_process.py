@@ -244,6 +244,42 @@ def test_running_process_waits_for_port_and_stops() -> None:
 
 
 # (spec) Step helpers
+@pytest.mark.parametrize("already_exited", [True, False])
+def test_ready_listener_cannot_hide_an_exited_process(
+    already_exited: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with subprocess.Popen(
+            [sys.executable, "-c", "input(); raise SystemExit(7)"],
+            cwd=tmp_path, stdin=subprocess.PIPE,
+        ) as child:
+            assert child.stdin is not None
+            if already_exited:
+                child.stdin.write(b"\n")
+                child.stdin.flush()
+                child.wait(timeout=5)
+            is_busy = processes.port_is_busy
+
+            def probe(port: int) -> bool:
+                if not already_exited:
+                    assert child.stdin is not None
+                    child.stdin.write(b"\n")
+                    child.stdin.flush()
+                    child.wait(timeout=5)
+                return is_busy(port)
+
+            monkeypatch.setattr(processes, "port_is_busy", probe)
+            with pytest.raises(
+                processes.ServerExitedBeforeReady, match="exited with status 7 before becoming ready"
+            ) as error:
+                processes.wait_for_port(child, port=port)
+            assert error.value.status == 7
+
+
+# (spec) Step helpers
 @pytest.mark.parametrize("ending", ["exit", "timeout"])
 def test_running_process_cleans_up_failed_start(ending: str, monkeypatch: pytest.MonkeyPatch) -> None:
     started: list[subprocess.Popen[bytes]] = []

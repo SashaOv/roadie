@@ -60,6 +60,14 @@ _trace_collector: ContextVar[TraceCollector | None] = ContextVar(
 signal_server = signal_process_tree
 
 
+class ServerExitedBeforeReady(SystemExit):
+    status: int
+
+    def __init__(self, process: subprocess.Popen[bytes], status: int) -> None:
+        self.status = status
+        super().__init__(f"{_process_name(process)} exited with status {status} before becoming ready")
+
+
 # (spec) Step helpers
 @dataclass(frozen=True)
 class RunningProcess:
@@ -355,13 +363,12 @@ def _wait_for_ready(
 ) -> None:
     deadline = time.monotonic() + timeout
     while True:
-        if ready():
-            return
+        is_ready = process.poll() is None and ready()
         return_code = process.poll()
         if return_code is not None:
-            raise SystemExit(
-                f"{_process_name(process)} exited with status {return_code} before becoming ready"
-            )
+            raise ServerExitedBeforeReady(process, return_code)
+        if is_ready:
+            return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise SystemExit(f"{_process_name(process)} {timeout_message}")

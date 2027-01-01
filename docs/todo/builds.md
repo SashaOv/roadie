@@ -2357,7 +2357,7 @@ helpers, which is Niva's change.
 
 ### Patches
 
-- [ ] **R20.1: Never report an exited server ready.**
+- [x] **R20.1: Never report an exited server ready.**
   Decision 6, and the exit status kept on the failure so R20.2 can read it;
   messages are unchanged. Test: the process has exited while another listener
   answers on the port; the start fails with `exited with status <n> before
