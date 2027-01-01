@@ -126,52 +126,52 @@ class Service(Step[Deployment]):
         return fingerprint
 
     def serve(self, run: "Run", value: Deployment) -> None:
-        name = self._label()
-        terminal = None if self.keeps_stdin else TerminalInput.open(sys.stdin)
-        hint = "h for help, Ctrl-C to stop" if terminal is not None else "Ctrl-C to stop"
-        services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
-        down: set[int] = set()
-        registration = (
-            serving_requests(project_root(), [step._label() for step in services])
-            if _watched(run, services, down, value) else nullcontext()
-        )
-        with registration as requests:
-            print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
-            if requests is not None:
-                self._serve_loop(run, services, down, value, terminal, requests)
+        try:
+            name = self._label()
+            terminal = None if self.keeps_stdin else TerminalInput.open(sys.stdin)
+            hint = "h for help, Ctrl-C to stop" if terminal is not None else "Ctrl-C to stop"
+            services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
+            down: set[int] = set()
+            registration = (
+                serving_requests(project_root(), [step._label() for step in services])
+                if _watched(run, services, down, value) else nullcontext()
+            )
+            with registration as requests:
+                print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
+                if requests is not None:
+                    self._serve_loop(run, services, down, value, terminal, requests)
+        except KeyboardInterrupt:
+            request_stop()
 
     def _serve_loop(
         self, run: "Run", services: tuple["Service", ...], down: set[int], value: Deployment,
         terminal: TerminalInput | None, requests: RestartRequests,
     ) -> None:
         request_check = time.monotonic()
-        try:
-            while not interrupt_requested():
-                watching = _watched(run, services, down, value)
-                if watching and _service_exited(list(watching.values())):
+        while not interrupt_requested():
+            watching = _watched(run, services, down, value)
+            if watching and _service_exited(list(watching.values())):
+                return
+            if not watching:
+                wait_for_interrupt(0.1)
+            if time.monotonic() >= request_check:
+                request_check = time.monotonic() + 1
+                if self._remote_commands(run, services, down, requests):
                     return
-                if not watching:
-                    wait_for_interrupt(0.1)
-                if time.monotonic() >= request_check:
-                    request_check = time.monotonic() + 1
-                    if self._remote_commands(run, services, down, requests):
+            if terminal is not None:
+                try:
+                    line = terminal.poll()
+                except OSError as error:
+                    print(f"cannot read terminal commands: {error}", file=sys.stderr, flush=True)
+                    terminal = None
+                    continue
+                if line is not None:
+                    command = line.strip()
+                    if command == "q":
+                        request_stop()
                         return
-                if terminal is not None:
-                    try:
-                        line = terminal.poll()
-                    except OSError as error:
-                        print(f"cannot read terminal commands: {error}", file=sys.stderr, flush=True)
-                        terminal = None
-                        continue
-                    if line is not None:
-                        command = line.strip()
-                        if command == "q":
-                            request_stop()
-                            return
-                        if self._terminal_command(line, services, run, down):
-                            return
-        except KeyboardInterrupt:
-            request_stop()
+                    if self._terminal_command(line, services, run, down):
+                        return
 
     def _remote_commands(
         self, run: "Run", services: tuple["Service", ...], down: set[int], requests: RestartRequests,
@@ -296,6 +296,30 @@ class Service(Step[Deployment]):
         print(f"{name} is up: {started.url}", flush=True)
 
 
+# (spec) Step kinds
+class HttpService(Service):
+    """A service whose `_start_cmd` waits for `health_path` (default `/`) to
+    answer 200, unless the call names another path."""
+
+    health_path: ClassVar[str] = "/"
+
+    def _start_cmd(
+        self,
+        *args: str,
+        port: int,
+        environment: Mapping[str, str] | None = None,
+        timeout: float = 120,
+        health_path: str | None = None,
+    ) -> RunningProcess:
+        return super()._start_cmd(
+            *args,
+            port=port,
+            environment=environment,
+            timeout=timeout,
+            health_path=self.health_path if health_path is None else health_path,
+        )
+
+
 def _watched(
     run: "Run", services: tuple[Service, ...], down: set[int], value: Deployment,
 ) -> dict[int, tuple[str, subprocess.Popen[bytes]]]:
@@ -328,27 +352,3 @@ def _finish_service_exit(name: str, status: int) -> None:
     if status != 0:
         raise StepFailed(name, f"exited with status {status}")
     print(f"{name} exited", flush=True)
-
-
-# (spec) Step kinds
-class HttpService(Service):
-    """A service whose `_start_cmd` waits for `health_path` (default `/`) to
-    answer 200, unless the call names another path."""
-
-    health_path: ClassVar[str] = "/"
-
-    def _start_cmd(
-        self,
-        *args: str,
-        port: int,
-        environment: Mapping[str, str] | None = None,
-        timeout: float = 120,
-        health_path: str | None = None,
-    ) -> RunningProcess:
-        return super()._start_cmd(
-            *args,
-            port=port,
-            environment=environment,
-            timeout=timeout,
-            health_path=self.health_path if health_path is None else health_path,
-        )

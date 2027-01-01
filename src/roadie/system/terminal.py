@@ -12,27 +12,6 @@ _READ_SIZE = 4096
 _LINE_LIMIT = 65_536
 
 
-@contextmanager
-def without_background_stdin() -> Iterator[None]:
-    """Hide the terminal from startup code that configures readline on import."""
-    stream = sys.stdin
-    if not hasattr(os, "tcgetpgrp") or not stream.isatty() or _foreground(stream.fileno()):
-        yield
-        return
-    fd = stream.fileno()
-    inheritable = os.get_inheritable(fd)
-    with open(os.devnull, "rb") as null:
-        saved = os.dup(fd)
-        try:
-            os.dup2(null.fileno(), fd, inheritable=inheritable)
-            yield
-        finally:
-            try:
-                os.dup2(saved, fd, inheritable=inheritable)
-            finally:
-                os.close(saved)
-
-
 class TerminalInput:
     _fd: int | None
     _encoding: str
@@ -85,6 +64,27 @@ class TerminalInput:
             return None
         self._pending = tail
         return line.decode(self._encoding, errors="replace").rstrip("\r")
+
+
+@contextmanager
+def without_background_stdin() -> Iterator[None]:
+    """Hide the terminal from startup code that configures readline on import."""
+    stream = sys.stdin
+    if not hasattr(os, "tcgetpgrp") or not stream.isatty() or _foreground(stream.fileno()):
+        yield
+        return
+    fd = stream.fileno()
+    inheritable = os.get_inheritable(fd)
+    with open(os.devnull, "rb") as null:
+        saved = os.dup(fd)
+        try:
+            os.dup2(null.fileno(), fd, inheritable=inheritable)
+            yield
+        finally:
+            try:
+                os.dup2(saved, fd, inheritable=inheritable)
+            finally:
+                os.close(saved)
 
 
 def _foreground(fd: int) -> bool:

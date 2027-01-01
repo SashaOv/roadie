@@ -212,6 +212,24 @@ def test_ctrl_c_stops_a_requested_service_that_outlives_it(
 
 # (spec) Requested result
 @posix_only
+def test_sigterm_between_ready_announcement_and_wait_exits_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment = FakeDeployment()
+
+    def terminate_at_handoff(*_args: object) -> None:
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(Service, "_serve_loop", terminate_at_handoff)
+    try:
+        execute([fake_server(deployment)])
+    except KeyboardInterrupt:
+        pytest.fail("SIGTERM escaped the serving handoff")
+    assert deployment.stopped
+
+
+# (spec) Requested result
+@posix_only
 def test_sigterm_while_a_requested_service_is_up_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
     started = threading.Event()
     released = threading.Event()
@@ -476,20 +494,24 @@ def test_restart_uses_the_original_launch_settings(
     server = fake_server(None)
     script = tmp_path / "serve.py"
     script.write_text(
-        "import os, sys\n"
-        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "import os, socket, sys\n"
+        "from http.server import BaseHTTPRequestHandler\n"
+        "from http_service import HealthServer\n"
+        "def reject_lookup(host):\n"
+        "    raise AssertionError(f'loopback fixture tried to resolve {host}')\n"
+        "socket.getfqdn = reject_lookup\n"
         "class Handler(BaseHTTPRequestHandler):\n"
         "    def do_GET(self):\n"
         "        self.send_response(200 if self.path == '/health' else 404)\n"
         "        self.end_headers()\n"
         "        self.wfile.write(' '.join((sys.argv[2], os.environ['ORIGINAL'])).encode())\n"
-        "HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n"
+        "HealthServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n"
     )
     port = available_port()
     monkeypatch.setenv("ORIGINAL", "before")
     launched = server._start_cmd(
         sys.executable, str(script), str(port), "argument",
-        port=port, health_path="/health", timeout=5,
+        port=port, environment={"PYTHONPATH": str(FIXTURES)}, health_path="/health", timeout=5,
     )
     deployment = Deployment(launched.process, launched.url, launched.readers, _launch=launched._launch)
     deployment = replace(deployment, storage=tmp_path / "storage")
