@@ -196,6 +196,19 @@ builds, then the one planned build. Unplanned work is in
   with 32 workers, or 24 copies at once. Its peak in those passes was 0.19 to
   0.5 MB. Neither CPU load nor 900 extra processes reproduces it; the cause is
   unconfirmed.
+- 2027-01-01: on Niva (`1f1fbdbe`, 838 files), listing the repository takes
+  10 ms and reading every file's status 7 ms. For `CargoPackage("jammer_server")`,
+  `declared_files` takes 214 ms in a fresh scope, its fingerprint 243 ms, and
+  reading the status of its 152 files 3 ms.
+- 2027-01-01: three more `roadie checks` runs in a row failed that test, the
+  last with a peak of 2216926. The peaks on both machines lie within 2 percent
+  of each other, which suggests one fixed allocation, not timing.
+- 2027-01-01: a prototype in a pseudo-terminal read `r`, ran a child process,
+  then called `os.execv` with `sys.executable` and `sys.orig_argv[1:]`. The new
+  program had the same PID, arguments, terminal and foreground group, and read
+  the next line. Roadie itself has not been driven this way.
+- 2027-01-01: hashing the 268 Python files a Roadie process has loaded takes
+  45 ms; only a run that serves does it.
 - 2027-01-01: on that machine `/tmp/.git` is an empty directory of another
   user, and three directory tests fail under it. The suite needs
   `TMPDIR=/var/tmp` there.
@@ -2411,6 +2424,200 @@ helpers, which is Niva's change.
 **Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R20.build.log`
 
 **Evidence.** `~/.local/state/onespec/roadie-f230d5b2/R20.evidence.log`
+
+**Review (2027-01-01).** Executed by codex; reviewed at `a80474a8`, tree
+`476b5024`.
+
+- The nine patches carry their planned names, followed by one `R20: Fix`
+  commit. The executor pushed after a local run with three failures, two of
+  them new, so the first CI run (53179292733) failed on them. Two of the three
+  granted CI runs were used.
+- Acceptance passes at `a80474a8`: CI run 53179909133 on `ubuntu-latest` (12
+  `tracing_only` passed, then `roadie --enforce checks`, 644 passed) and
+  `macos-latest` (644 passed), the live clause; R20.9's scenario; and 654
+  passed locally with 4 workers.
+- Outside acceptance, Vite 7.3.8 served under Roadie with an `api` service
+  behind it: `r` restarted `api`, Vite kept answering, and `q` exited 0.
+- The review found and fixed three defects, each with a test that fails
+  without its fix:
+  - `r` stopped a service whose deployment holds no saved command, such as one
+    a step builds by hand as Niva does, and could never start it again. It is
+    now left running, with a message.
+  - After an edit to a step's code, `r` built with the loaded code and
+    recorded the result under the edited code's hash, so later runs reused a
+    stale value. Editing a built-in step's setting was ignored without a word.
+    After an edit to any Python file the run loaded, the restart now fails,
+    names the file and says to start Roadie again.
+  - SIGTERM arriving while Roadie printed made a clean stop exit 1
+    (`reentrant call`), in 9 of 160 tries. The handler now only raises, as
+    Ctrl-C does; 160 of 160 then exited 0. The handler predates R20.
+- With the fixes, `TMPDIR=/var/tmp uv run roadie checks` with 32 workers gives
+  659 passed, 4 skipped and one failure, the five-megabyte server test. CI has
+  not run on the fixes.
+- That test failed in two of the executor's runs and four of the review's
+  seven, always under `roadie checks` with 32 workers, including the last
+  three in a row. Its cause is unconfirmed; R20.10 takes it up.
+
+### Extension: the stack keeps itself up to date
+
+Reopened by the author on 2027-01-01, taking in what was proposed as R21. R20.1
+to R20.9 and the review above stand as delivered.
+
+**Planning deficiency.** The plan for R20.1 to R20.9 was incomplete, and the
+executor built what it said. Decision 10 rebuilt inside the serving process
+without saying what happens when a build file, which that process loaded once,
+is edited. The result was the stale record found in review, and then a refusal
+where the user needs a restart. The plan also left saving and crashes to a
+later build, although getting back into the loop was the author's first
+question.
+
+**Improvement.** With `roadie dev` running, saving a file is enough. A source
+edit rebuilds and restarts only the services it affects, at the same URLs. An
+edit to a build file builds in a fresh process and then restarts the whole
+stack. A build that fails changes nothing that runs, and a service that crashes
+or a stack that does not come back waits for the next change.
+
+**What becomes of the review's fixes.** The refusal of a service with no saved
+command and the SIGTERM fix stay. The check for edited Python files stays as
+the trigger of decision 22; R20.12 replaces its message and the spec text.
+
+**Decisions.** Names are proposed.
+
+Deployments with their own fields:
+
+20. `RunningProcess.extend(cls, **fields)` returns a `cls`, a subclass of
+    `RunningProcess`, with this one's process, URL and saved command and the
+    given fields, so it can be restarted.
+21. A restart stops the process with `RunningProcess.stop_process()`, which is
+    what `stop` does by default. A subclass that overrides `stop` to clean up,
+    such as deleting temporary storage, cleans up only when the run ends.
+
+The outer loop, when a loaded Python file has changed:
+
+22. `r`, `r <name>` and `--restart NAME` then restart the whole stack, the
+    requested service included, and Roadie prints `<files> changed;
+    restarting the stack`. Nothing of the old stack is kept, because the edit
+    may add, remove or redefine any service, the requested one included. When
+    only other inputs changed, decisions 10 to 12 apply unchanged.
+23. Roadie first runs a fresh Roadie process with this run's arguments and an
+    internal option that makes it prepare: load the build files, take the run
+    lock, build the reusable steps the run needs, and exit. It leaves out
+    services, steps that depend on one and steps that are not reusable; those
+    build after the swap. Its standard input is the null device. The old stack
+    keeps running.
+24. If preparing fails, Roadie prints the failure and `stack not restarted`,
+    and everything stays up.
+25. If it succeeds, Roadie tears the stack down, ends the run, and replaces
+    itself (`os.execv`) with the same interpreter and arguments. The PID,
+    terminal and process group are kept (Facts). The new run reuses what was
+    prepared. A URL is kept only when its port is preferred and free. With
+    `--enforce`, which reuses nothing, the steps build again.
+26. If the replacement fails before its stack is up, it prints the failure and
+    `stack is down (r to try again, q to stop)` and waits for `r`, or, when the
+    stack had a service with `restart_on_save`, for a change to a file it
+    loaded or watches. Each try is a fresh process. Without a terminal or such
+    a service it exits 1. A first start that fails exits, as today.
+27. Ctrl-C and SIGTERM while preparing stop that process and the stack, and
+    while waiting end Roadie. `--report` gets a run of its own from each
+    process.
+
+Restarting on save:
+
+28. `Service.restart_on_save: ClassVar[bool] = False`. Roadie watches for a
+    service that sets it while the run serves, with or without a terminal. The
+    line for the requested service then ends `(watching for changes, h for
+    help, Ctrl-C to stop)`.
+29. Roadie watches the files `Input.declared_files` returns for the inputs of
+    the service and of the steps behind it, up to other services. An input that
+    declares no files, such as `Env`, is not watched. When any service is
+    watched, so are the Python files the run loaded, and a change to one is
+    handled by decisions 22 to 26.
+30. Twice a second Roadie compares each watched file's size, modification time
+    and inode, and those of the directories that hold them up to the step's
+    base directory. It lists the files again only when one of these changed. On
+    Niva, checking a package's 152 files takes 3 ms and listing them 214 ms
+    (Facts).
+31. A change counts once two checks in a row agree, so quick saves cause one
+    rebuild. Roadie prints `changed: <path>`, or `changed: <path> and <n>
+    more`.
+32. The rebuild is the one `r` uses. Afterwards only the services whose
+    fingerprint differs from the one they last started with are restarted, so a
+    file saved with the same content restarts nothing. `r` still always
+    restarts. A change made during a rebuild is seen after it.
+33. A rebuild that fails prints the failure and `waiting for changes`. The same
+    files are not tried again until one changes.
+
+Crashes:
+
+34. When a service with `restart_on_save` exits by itself, with any status,
+    Roadie prints `<name> is down: exited with status <n>; waiting for
+    changes`, and the run goes on. The next change that affects it, `r`, or
+    `--restart` starts it. Roadie never starts it again unasked, so a crash
+    cannot loop.
+35. A service without the setting still ends the run when it exits. So does the
+    requested service when it exits with status 0.
+
+Not in the extension: restarting services that depend on a restarted one; operating-system file
+events; Windows; and Niva's move, which is Niva's change.
+
+**Acceptance check.**
+
+- `TMPDIR=/var/tmp uv run roadie checks` passes here before the push, with no
+  exception for the five-megabyte test, which R20.10 settles.
+- CI passes on `ubuntu-latest` and `macos-latest`: the live clause.
+- R20.17's scenario passes as part of the suite.
+
+**Author actions at completion.** None beyond the grant below.
+
+- Grant: the executor pushes `main` after R20.17, once the local checks pass,
+  including the review's fix commit, and pushes `R20: Fix` commits for a
+  failing CI clause, up to three CI runs. This is separate from the first
+  grant, whose last run stays unused.
+  AUTHOR:granted
+
+### Extension patches
+
+- [ ] **R20.10: Make the five-megabyte test reliable**.
+  Find what allocates the 2.2 MB peak under `roadie checks` (Facts), and fix
+  the server output's memory use or the measurement, whichever is wrong. The
+  limit is not raised and the test not skipped to get there. Verified by three
+  full `roadie checks` runs in which it passes.
+- [ ] **R20.11: Let a step extend a deployment and keep it restartable**.
+  Decisions 20 and 21, with the spec. Tests: a subclass with its own fields
+  restarts with them; its cleanup in `stop` runs once, when the run ends.
+- [ ] **R20.12: Restart the stack in a fresh process after a build-file edit**.
+  Decisions 22 to 25 and 27, with the spec; replaces the refusal. Tests: an
+  edited step's code, a built-in step's setting, an imported module and an
+  included file each take effect; a service added and one removed; a syntax
+  error and a failed step leave every PID unchanged; prepared steps are
+  reused; a step that depends on a service builds after the swap; `--restart`;
+  Ctrl-C and SIGTERM while preparing; the report; no process is left behind.
+- [ ] **R20.13: Wait for another try when the new stack does not start**.
+  Decision 26's wait for `r`, with the spec. Tests: a service that fails to
+  start, then a fix and `r`; `q`, Ctrl-C and SIGTERM while waiting; no
+  terminal exits 1; a failed first start exits.
+- [ ] **R20.14: Notice changes to a service's files**.
+  Decisions 29 to 31, in the engine, not yet called by a run. Tests: an edit, a
+  new file, a deleted file, a new directory, a file replaced by renaming, an
+  ignored file, several quick saves, and no listing while nothing changes.
+- [ ] **R20.15: Restart what a saved file affects**.
+  Decisions 28, 32 and 33, and the waits for a change in decisions 26 and 29,
+  with the spec. Tests: only the affected service gets a new PID; the same
+  content restarts nothing; a failed build keeps every PID and is not repeated;
+  a fix then restarts; a change during a build; a saved build file restarts the
+  stack; a stack that is down returns on a save; no terminal; `--jobs` 1 and 2.
+- [ ] **R20.16: Keep the stack up when a watched service crashes**.
+  Decisions 34 and 35, with the spec. Tests: statuses 0 and 3; a save, `r` and
+  `--restart` each bring it back; no start without one; a service without the
+  setting ends the run; a crash during a rebuild.
+- [ ] **R20.17: Edit a running stack through the CLI**.
+  A test runs the real `roadie` on a temporary project with a `web` service
+  over an `api` built from a source file. Nothing is typed. A broken save
+  leaves `api` serving the old content, a good one serves the new content at
+  the same URL, and `web` keeps its PID. `api` is killed, and the next save
+  brings it back. A broken `build.py` leaves the stack up; a good one restarts
+  it with the new setting under the same Roadie PID. SIGTERM ends the run with
+  exit 0. The backlog's two items on saving and crashes are deleted.
 
 ## Backlog
 
