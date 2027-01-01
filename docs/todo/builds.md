@@ -203,6 +203,17 @@ builds, then the one planned build. Unplanned work is in
 - 2027-01-01: three more `roadie checks` runs in a row failed that test, the
   last with a peak of 2216926. The peaks on both machines lie within 2 percent
   of each other, which suggests one fixed allocation, not timing.
+- 2027-01-01: R20.10 traced that peak to CPython resizing its table of interned
+  strings (1.9 MB) during the measurement. Earlier tests in the same worker had
+  filled the table; Roadie's own memory was within the limit.
+- 2027-01-01: a step class in `build.py` that calls a function of an imported
+  `helper.py` is reused after `helper.py` is edited, with the old output. The
+  code hash covers only modules that define a class of the step's hierarchy.
+- 2027-01-01: on Niva's root build file, 13 of 66 steps import project modules
+  outside their code hash, directly or through others (`niva.host`,
+  `niva.macho`, `niva.vendor.common`, `jammer_build.junit`,
+  `forge.environment` and others). Finding them from the import statements
+  takes 53 ms for all 66 steps.
 - 2027-01-01: a prototype in a pseudo-terminal read `r`, ran a child process,
   then called `os.execv` with `sys.executable` and `sys.orig_argv[1:]`. The new
   program had the same PID, arguments, terminal and foreground group, and read
@@ -2240,7 +2251,7 @@ tracing refusals have one home, the engine.
 
 ## R20: A running dev stack restarts its services on command
 
-Status: planned, approved 2027-01-01
+Status: implemented 2027-01-01 (commits R20.*)
 
 **Improvement.** `roadie dev` becomes a stack the user can drive. In its
 terminal, `r` rebuilds what changed and restarts the services behind `dev`, at
@@ -2618,6 +2629,34 @@ events; Windows; and Niva's move, which is Niva's change.
   brings it back. A broken `build.py` leaves the stack up; a good one restarts
   it with the new setting under the same Roadie PID. SIGTERM ends the run with
   exit 0. The backlog's two items on saving and crashes are deleted.
+
+**Extension review (2027-01-01).** Executed by codex in two launches; the first
+stopped at its usage limit before any commit. Reviewed at `61ccdc8d`, tree
+`6a7af82d`.
+
+- The eight patches carry their planned names, and the executor pushed after a
+  passing local run. One of the three granted CI runs was used.
+- Acceptance passes at `61ccdc8d`: 693 passed and 4 skipped locally with 32
+  workers; CI run 53210712890 on `ubuntu-latest` (12 `tracing_only`, then
+  `roadie --enforce checks`, 683 passed) and `macos-latest` (683 passed), the
+  live clause; R20.17's scenario. The five-megabyte test passed in three full
+  runs, with its limit unchanged, now measured in a process of its own.
+- Outside acceptance, Vite 6.4.1 served under Roadie with a watched `api`
+  behind it: a save restarted `api` at once and kept Vite's process; a broken
+  `build.py` left both up; a good one restarted both under the same Roadie PID;
+  SIGTERM exited 0 and left no process.
+- The review found and fixed two defects, each with a test that fails without
+  its fix:
+  - A service that was down stayed down after a save that returned its inputs
+    to the content it last ran with, such as undoing the edit that broke it, or
+    saving again after a crash.
+  - A file saved while the stack was starting was never noticed, so the stack
+    served the old version without a word.
+- With the fixes, `TMPDIR=/var/tmp uv run roadie checks` gives 696 passed and 4
+  skipped. CI has not run on them.
+- A build-file edit rebuilds every step that can be prepared, not only those it
+  affects. The executor chose this because the code hash misses imported helper
+  modules (Facts); R21 takes up both.
 
 ## Backlog
 

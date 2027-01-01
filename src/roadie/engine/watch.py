@@ -63,7 +63,11 @@ class _Watch:
 class FileWatcher:
     _watches: list[_Watch]
 
-    def __init__(self, services: Sequence[Step[Any]], python_files: Sequence[Path] = ()) -> None:
+    def __init__(
+        self, services: Sequence[Step[Any]], python_files: Sequence[Path] = (),
+        *, since_ns: int | None = None,
+    ) -> None:
+        """Watch from now on, and report files modified after `since_ns` at the first poll."""
         self._watches = []
         owners: dict[int, set[int]] = {}
         steps: dict[int, Step[Any]] = {}
@@ -86,6 +90,9 @@ class FileWatcher:
                 if initial.files:
                     self._watches.append(_Watch(step, frozenset(owners[key]), initial, initial))
         self.add_fixed_files(python_files)
+        if since_ns is not None:
+            for watch in self._watches:
+                watch.settled = _before(watch.settled, since_ns)
 
     def add_fixed_files(self, paths: Sequence[Path]) -> None:
         added = frozenset(paths).difference(self.files())
@@ -119,6 +126,14 @@ class FileWatcher:
                 services.update(watch.services)
             watch.settled = watch.latest
         return FileChange(tuple(sorted(paths)), frozenset(services)) if paths else None
+
+
+def _before(snapshot: _Snapshot, since_ns: int) -> _Snapshot:
+    """Forget the status of files modified after `since_ns`, so they count as changed."""
+    return _Snapshot(snapshot.files, {
+        path: None if path in snapshot.files and stamp is not None and stamp[1] > since_ns else stamp
+        for path, stamp in snapshot.stamps.items()
+    })
 
 
 def _snapshot(

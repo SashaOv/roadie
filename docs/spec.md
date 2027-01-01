@@ -598,10 +598,11 @@ files the run loaded. Twice a second it checks file size, modification time
 and inode, and checks the containing directories up to the step's base
 directory. It relists declared files when one of these statuses changes.
 Changes settle when two checks agree. Roadie prints `changed: <path>` or
-`changed: <path> and <n> more`.
+`changed: <path> and <n> more`. A file saved while the stack was starting counts
+as changed once it serves.
 
 Roadie rebuilds the affected services' prerequisites and restarts only
-services whose fingerprint changed since they last started. Saving unchanged
+services that are down or whose fingerprint changed since they last started. Saving unchanged
 content leaves their processes up. A failed rebuild leaves the old processes
 up, prints the failure and `waiting for changes`, and waits for another
 change. A save during a rebuild is observed after it. An explicit restart

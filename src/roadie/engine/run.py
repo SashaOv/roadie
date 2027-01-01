@@ -66,6 +66,7 @@ class Run:
     _service_fingerprints: dict[int, str]
     _sources: LoadedSources | None
     _stack_reload: StackReload | None
+    _started_ns: int
 
     def __init__(
         self,
@@ -80,6 +81,7 @@ class Run:
         self._service_fingerprints = {}
         self._sources = None
         self._stack_reload = None
+        self._started_ns = time.time_ns()
         self._jobs = jobs
         # (spec) Step values
         self.env: Mapping[str, str] = MappingProxyType(dict(env or {}))

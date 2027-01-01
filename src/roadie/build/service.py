@@ -140,7 +140,9 @@ class Service(Step[Deployment]):
             services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
             watched = tuple(step for step in services if step.restart_on_save)
             python_files = tuple(run._sources.digests) if run._sources is not None else ()
-            watcher = FileWatcher(watched, python_files) if watched else None
+            watcher = (
+                FileWatcher(watched, python_files, since_ns=run._started_ns) if watched else None
+            )
             if watcher is not None:
                 hint = "watching for changes, h for help, Ctrl-C to stop"
             down: set[int] = set()
@@ -327,7 +329,8 @@ class Service(Step[Deployment]):
             if on_save:
                 selected = tuple(
                     step for step in selected
-                    if run._service_fingerprints.get(id(step)) != fingerprints[id(step)]
+                    if id(step) in down
+                    or run._service_fingerprints.get(id(step)) != fingerprints[id(step)]
                 )
                 if selected:
                     print(f"restarting {', '.join(step._label() for step in selected)}", flush=True)

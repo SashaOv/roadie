@@ -922,6 +922,51 @@ def test_watcher_observes_an_edit_made_during_a_rebuild(tmp_path: Path) -> None:
 
 
 # (spec) Requested result
+def test_watcher_observes_an_edit_made_while_the_stack_starts(tmp_path: Path) -> None:
+    build = _watch_stack(tmp_path, "Api")
+    mode = tmp_path / "mode.txt"
+    mode.write_text("blocking")
+    with socket.create_server(("127.0.0.1", 0)) as gate:
+        gate.settimeout(15)
+        _gate_bundle(build, gate.getsockname()[1])
+        with _headless_roadie(tmp_path, "--jobs", "1") as roadie:
+            client, _ = gate.accept()
+            with client:
+                mode.write_text("saved during start")
+                client.sendall(b"x")
+            api_port, _ = _wait_for_stack(roadie)
+            roadie.expect(rb"changed: mode.txt")
+            roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+            assert (tmp_path / "target/roadie/bundle.txt").read_text() == "saved during start"
+            os.kill(roadie.pid, signal.SIGTERM)
+            assert roadie.finish() == 0
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("cause", ["failed start", "crash"])
+def test_a_save_brings_back_a_down_service_at_the_content_it_last_ran(
+    tmp_path: Path, cause: str,
+) -> None:
+    _watch_stack(tmp_path, "Api")
+    _exit_stack_service_on_signal(tmp_path, 3)
+    mode = tmp_path / "mode.txt"
+    with _headless_roadie(tmp_path, "--jobs", "1") as roadie:
+        api_port, _ = _wait_for_stack(roadie)
+        api, web = _stack_pids(tmp_path)
+        if cause == "crash":
+            os.kill(api, signal.SIGUSR1)
+        else:
+            mode.write_text("down")
+        roadie.expect(rb"api is down")
+        mode.write_text("good")
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        new_api, same_web = _stack_pids(tmp_path)
+        assert new_api != api and same_web == web
+        os.kill(roadie.pid, signal.SIGTERM)
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
 def test_headless_watched_stack_reloads_and_recovers_on_save(tmp_path: Path) -> None:
     build = _watch_stack(tmp_path, "Api")
     with _headless_roadie(tmp_path, "--jobs", "1") as roadie:
