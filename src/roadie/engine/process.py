@@ -14,9 +14,10 @@ import urllib.request
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import TextIOWrapper
 from pathlib import Path
+from types import MappingProxyType
 from typing import IO, Any, TextIO
 
 from roadie.engine.errors import StepFailed
@@ -68,12 +69,23 @@ class ServerExitedBeforeReady(SystemExit):
         super().__init__(f"{_process_name(process)} exited with status {status} before becoming ready")
 
 
+@dataclass(frozen=True)
+class _ServerLaunch:
+    command: "Command"
+    environment: Mapping[str, str]
+    inherit_stdin: bool
+    port: int
+    timeout: float
+    health_path: str | None
+
+
 # (spec) Step helpers
 @dataclass(frozen=True)
 class RunningProcess:
     process: subprocess.Popen[bytes]
     url: str
     readers: tuple[threading.Thread, ...] = ()
+    _launch: _ServerLaunch | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def stop(self) -> None:
         """Signal the process tree with SIGTERM, wait up to 10 seconds, then
@@ -82,6 +94,20 @@ class RunningProcess:
         stop_process_tree(self.process)
         for reader in self.readers:
             reader.join()
+
+    def restart(self, label: str) -> "RunningProcess":
+        """Start the stopped process again with its original launch settings."""
+        launch = self._launch
+        if launch is None:
+            raise StepFailed(label, "no saved command to restart")
+        if port_is_busy(launch.port):
+            raise StepFailed(label, f"port {launch.port} is in use")
+        started = launch.command._start_server(launch)
+        try:
+            return replace(self, process=started.process, readers=started.readers)
+        except BaseException:
+            started.stop()
+            raise
 
 
 class _Tail(list[str]):
@@ -238,6 +264,14 @@ class Command:
         process tree is stopped. A command that cannot start fails as `run`
         does. The program is found as `run` finds it.
         """
+        launch = _ServerLaunch(
+            self, MappingProxyType(self._environment()), _inherit_stdin.get(),
+            port, timeout, health_path,
+        )
+        return self._start_server(launch)
+
+    def _start_server(self, launch: _ServerLaunch) -> RunningProcess:
+        port, timeout, health_path = launch.port, launch.timeout, launch.health_path
         print("+", shlex.join(self.args), flush=True)
         prefix = current_prefix()
         sink = current_sink()
@@ -247,8 +281,8 @@ class Command:
             process = spawn_in_own_group(
                 self.args,
                 cwd=self.cwd,
-                environment=self._environment(),
-                stdin=None if _inherit_stdin.get() else subprocess.DEVNULL,
+                environment=launch.environment,
+                stdin=None if launch.inherit_stdin else subprocess.DEVNULL,
                 stdout=subprocess.PIPE if piped else None,
                 stderr=subprocess.PIPE if piped else None,
             )
@@ -272,7 +306,7 @@ class Command:
                     process, lambda: http_url_is_ready(health_url), timeout,
                     f"did not become ready at {health_url} within {timeout:g}s",
                 )
-            return RunningProcess(process, url, readers)
+            return RunningProcess(process, url, readers, _launch=launch)
         except BaseException:
             untrack_process(process)
             stop_process_tree(process)

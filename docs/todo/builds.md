@@ -2373,7 +2373,7 @@ helpers, which is Niva's change.
   service the served one depends on exits with 0 and with 3; the others are
   torn down; Ctrl-C and SIGTERM still end the wait with exit 0; a deployment
   without a `process` is not watched.
-- [ ] **R20.4: Start a stopped service again with its own settings.**
+- [x] **R20.4: Start a stopped service again with its own settings.**
   Decision 11's `RunningProcess` command and `Service.restart`, not yet called
   by a run. Tests: same arguments, environment, port and health path; a
   subclass's extra fields are kept; a port taken meanwhile fails.

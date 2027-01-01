@@ -49,6 +49,12 @@ class Service(Step[Deployment]):
     def teardown(self, value: Deployment) -> None:
         value.stop()
 
+    def restart(self, run: "Run", value: Deployment) -> Deployment:
+        """Start a stopped deployment again without calling `build`."""
+        if not isinstance(value, RunningProcess):
+            raise StepFailed(self._label(), "no saved command to restart")
+        return value.restart(self._label())
+
     def output_fingerprint(self, fingerprint: str, value: Deployment) -> str:
         return fingerprint
 

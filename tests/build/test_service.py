@@ -5,7 +5,8 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+import urllib.request
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -461,3 +462,54 @@ def test_port_retries_only_startup_collisions(
             server.build(Run())
     assert seen == list(range(101, 101 + len(statuses)))
     assert capsys.readouterr().out.count("is in use; trying") == len(statuses) - 1
+
+
+# (spec) Step kinds
+@pytest.mark.parametrize("occupied", [False, True])
+def test_restart_uses_the_original_launch_settings(
+    occupied: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @dataclass(frozen=True)
+    class Deployment(RunningProcess):
+        storage: Path = tmp_path
+
+    server = fake_server(None)
+    script = tmp_path / "serve.py"
+    script.write_text(
+        "import os, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "class Handler(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200 if self.path == '/health' else 404)\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(' '.join((sys.argv[2], os.environ['ORIGINAL'])).encode())\n"
+        "HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()\n"
+    )
+    port = available_port()
+    monkeypatch.setenv("ORIGINAL", "before")
+    launched = server._start_cmd(
+        sys.executable, str(script), str(port), "argument",
+        port=port, health_path="/health", timeout=5,
+    )
+    deployment = Deployment(launched.process, launched.url, launched.readers, _launch=launched._launch)
+    deployment = replace(deployment, storage=tmp_path / "storage")
+    deployment.stop()
+    monkeypatch.setenv("ORIGINAL", "after")
+    if occupied:
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", port))
+            listener.listen()
+            with pytest.raises(StepFailed, match=f"port {port} is in use"):
+                server.restart(Run(), deployment)
+        return
+    restarted = server.restart(Run(), deployment)
+    try:
+        assert isinstance(restarted, Deployment)
+        assert restarted.storage == deployment.storage
+        assert restarted.process.pid != deployment.process.pid
+        assert restarted.url == deployment.url
+        with urllib.request.urlopen(f"{restarted.url}/health", timeout=2) as response:
+            assert response.read() == b"argument before"
+    finally:
+        restarted.stop()
