@@ -541,13 +541,18 @@ requested result whose kind serves. A class that sets `once_per_run`, as
 `Service` does, may be requested once in that run.
 
 While a requested service serves, Roadie watches every live service that has
-a process. When one exits, Roadie tears down the others. Status 0 prints
+a process. The watch begins after the build has finished. When a service
+without `restart_on_save` exits, Roadie tears down the others. Status 0 prints
 `<name> exited` and succeeds. Any other status fails with `<name> failed:
-exited with status <n>`. The watch begins after the build has finished.
+exited with status <n>`. A requested service that exits with status 0 also
+ends the run. For other exits of a service with `restart_on_save`, Roadie
+prints `<name> is down: exited with status <n>; waiting for changes` and
+continues serving. A change that affects the stopped service or an explicit
+restart can start it again.
 
 When Roadie owns the foreground terminal, it reads one command per line.
-`r` restarts the other live services, or the requested service when it is
-alone. `r <name>` restarts that service. `s` shows whether each service is
+`r` restarts the other services and also the requested service when it is
+down or alone. `r <name>` restarts that service. `s` shows whether each service is
 up or down and its URL, `q` stops the run as Ctrl-C does, and `h` lists the
 commands. Other lines print `unknown command: <line> (h for help)`. End of
 input stops reading commands.

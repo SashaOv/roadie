@@ -2606,7 +2606,7 @@ events; Windows; and Niva's move, which is Niva's change.
   content restarts nothing; a failed build keeps every PID and is not repeated;
   a fix then restarts; a change during a build; a saved build file restarts the
   stack; a stack that is down returns on a save; no terminal; `--jobs` 1 and 2.
-- [ ] **R20.16: Keep the stack up when a watched service crashes**.
+- [x] **R20.16: Keep the stack up when a watched service crashes**.
   Decisions 34 and 35, with the spec. Tests: statuses 0 and 3; a save, `r` and
   `--restart` each bring it back; no start without one; a service without the
   setting ends the run; a crash during a rebuild.

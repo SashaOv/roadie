@@ -43,7 +43,9 @@ class Deployment(Protocol):
 
 @dataclass
 class _RestartMonitor:
-    processes: dict[int, tuple[str, subprocess.Popen[bytes]]]
+    processes: dict[int, tuple["Service", subprocess.Popen[bytes]]]
+    requested: "Service"
+    down: set[int]
     exited: tuple[str, int] | None = None
     _done: threading.Event = field(default_factory=threading.Event)
     _guard: threading.Lock = field(default_factory=threading.Lock)
@@ -53,13 +55,15 @@ class _RestartMonitor:
             if interrupt_requested():
                 return
             with self._guard:
-                for name, process in self.processes.values():
+                for key, (step, process) in tuple(self.processes.items()):
                     status = process.poll()
                     if status is not None:
                         if interrupt_requested():
                             return
-                        self.exited = (name, status)
-                        break
+                        self.processes.pop(key)
+                        if not _wait_on_exit(step, self.requested, status, self.down):
+                            self.exited = (step._label(), status)
+                            break
             if self.exited is not None:
                 request_stop()
                 return
@@ -78,18 +82,18 @@ class _RestartMonitor:
     def remove(self, step: "Service") -> None:
         with self._guard:
             watched = self.processes.pop(id(step), None)
-        if watched is not None:
-            name, process = watched
-            status = process.poll()
-            if status is not None:
-                self.exited = (name, status)
-                raise KeyboardInterrupt
+            if watched is not None:
+                _, process = watched
+                status = process.poll()
+                if status is not None and not _wait_on_exit(step, self.requested, status, self.down):
+                    self.exited = (step._label(), status)
+                    raise KeyboardInterrupt
 
     def add(self, step: "Service", deployment: Deployment) -> None:
         process = getattr(deployment, "process", None)
         if process is not None:
             with self._guard:
-                self.processes[id(step)] = (step._label(), process)
+                self.processes[id(step)] = (step, process)
 
 
 # (spec) Step kinds
@@ -102,9 +106,9 @@ class Service(Step[Deployment]):
 
     As the requested result, a service prints `<name> is up: <url> (Ctrl-C to
     stop)` and watches each live service. Ctrl-C and SIGTERM end the wait. A
-    process that exits with status 0 prints `<name> exited`; any other status
-    fails the step with `exited with status <n>`. The run then tears down the
-    other services. A deployment without a `process` is not watched.
+    service with `restart_on_save` can stay down and wait for another change
+    or restart command. See docs/spec.md, "Requested result". A deployment
+    without a `process` is not watched.
     A service may be requested only once per run. Services read standard
     input from the null device unless requested with `keeps_stdin = True`.
     """
@@ -166,7 +170,7 @@ class Service(Step[Deployment]):
         watch_error: str | None = None
         while not interrupt_requested():
             watching = _watched(run, services, down, value)
-            if watching and _service_exited(list(watching.values())):
+            if watching and _service_exited(list(watching.values()), self, down):
                 return
             if not watching:
                 wait_for_interrupt(0.1)
@@ -247,7 +251,7 @@ class Service(Step[Deployment]):
             selected = (
                 self._find_service(services, command[1])
                 if len(command) == 2 else
-                tuple(step for step in services if step is not self) or (self,)
+                tuple(step for step in services if step is not self or id(step) in down) or (self,)
             )
             if selected:
                 return self._restart_services(run, services, selected, down)
@@ -259,7 +263,7 @@ class Service(Step[Deployment]):
         self, run: "Run", services: tuple["Service", ...], selected: tuple["Service", ...],
         down: set[int], *, on_save: bool = False,
     ) -> bool:
-        monitor = _RestartMonitor(_watched(run, services, down, run[self]))
+        monitor = _RestartMonitor(_watched(run, services, down, run[self]), self, down)
         swap = False
         try:
             with monitor.watch():
@@ -340,12 +344,11 @@ class Service(Step[Deployment]):
         value = run[step]
         monitor.remove(step)
         try:
-            if id(step) not in down:
-                if isinstance(value, RunningProcess):
-                    value.stop_process()
-                else:
-                    value.stop()
-                down.add(id(step))
+            if isinstance(value, RunningProcess):
+                value.stop_process()
+            elif id(step) not in down:
+                value.stop()
+            down.add(id(step))
             with (
                 parallel_output(OUTPUT_LINE_LIMIT) if run._jobs > 1 else nullcontext(),
                 current_step(step),
@@ -414,30 +417,42 @@ def _can_restart(step: Service, value: Deployment) -> bool:
 
 def _watched(
     run: "Run", services: tuple[Service, ...], down: set[int], value: Deployment,
-) -> dict[int, tuple[str, subprocess.Popen[bytes]]]:
-    watching: dict[int, tuple[str, subprocess.Popen[bytes]]] = {}
+) -> dict[int, tuple[Service, subprocess.Popen[bytes]]]:
+    watching: dict[int, tuple[Service, subprocess.Popen[bytes]]] = {}
     for step in services:
         if id(step) in down:
             continue
         deployment = run[step] if run._service_steps else value
         process = getattr(deployment, "process", None)
         if process is not None:
-            watching[id(step)] = (step._label(), process)
+            watching[id(step)] = (step, process)
     return watching
 
 
-def _service_exited(watching: list[tuple[str, subprocess.Popen[bytes]]]) -> bool:
-    for name, process in watching:
+def _service_exited(
+    watching: list[tuple[Service, subprocess.Popen[bytes]]], requested: Service, down: set[int],
+) -> bool:
+    for step, process in watching:
         try:
             status = process.wait(timeout=0.1 / len(watching))
         except subprocess.TimeoutExpired:
             continue
         if interrupt_requested():
             note_interrupt()
+        elif _wait_on_exit(step, requested, status, down):
+            continue
         else:
-            _finish_service_exit(name, status)
+            _finish_service_exit(step._label(), status)
         return True
     return False
+
+
+def _wait_on_exit(step: Service, requested: Service, status: int, down: set[int]) -> bool:
+    if not step.restart_on_save or (step is requested and status == 0):
+        return False
+    down.add(id(step))
+    print(f"{step._label()} is down: exited with status {status}; waiting for changes", flush=True)
+    return True
 
 
 def _finish_service_exit(name: str, status: int) -> None:

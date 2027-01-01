@@ -272,6 +272,28 @@ def _watch_stack(root: Path, *names: str) -> Path:
     return build
 
 
+def _exit_stack_service_on_signal(root: Path, status: int) -> None:
+    script = root / "stack.py"
+    script.write_text(script.read_text().replace(
+        "name, port, *bundle = sys.argv[1:]",
+        "import signal\n"
+        f"signal.signal(signal.SIGUSR1, lambda *_: sys.exit({status}))\n"
+        "name, port, *bundle = sys.argv[1:]",
+    ))
+
+
+def _gate_bundle(build: Path, port: int) -> None:
+    blocker = (
+        "import socket; "
+        f"s = socket.create_connection(('127.0.0.1', {port}), timeout=15); "
+        "s.recv(1); s.close()"
+    )
+    build.write_text(build.read_text().replace(
+        '"import threading; print(\'waiting in bundle\', flush=True); threading.Event().wait()"',
+        repr(blocker),
+    ))
+
+
 def _stack_pids(root: Path) -> tuple[int, int]:
     return int((root / "api.pid").read_text()), int((root / "web.pid").read_text())
 
@@ -879,15 +901,7 @@ def test_watcher_observes_an_edit_made_during_a_rebuild(tmp_path: Path) -> None:
     mode = tmp_path / "mode.txt"
     with socket.create_server(("127.0.0.1", 0)) as gate:
         gate.settimeout(15)
-        blocker = (
-            "import socket; "
-            f"s = socket.create_connection(('127.0.0.1', {gate.getsockname()[1]}), timeout=15); "
-            "s.recv(1); s.close()"
-        )
-        build.write_text(build.read_text().replace(
-            '"import threading; print(\'waiting in bundle\', flush=True); threading.Event().wait()"',
-            repr(blocker),
-        ))
+        _gate_bundle(build, gate.getsockname()[1])
         with _pty_roadie(tmp_path, "--jobs", "2") as roadie:
             api_port, _ = _wait_for_stack(roadie)
             old_api, web = _stack_pids(tmp_path)
@@ -930,6 +944,91 @@ def test_headless_watched_stack_reloads_and_recovers_on_save(tmp_path: Path) -> 
         os.kill(roadie.pid, signal.SIGTERM)
         assert roadie.finish() == 0
     assert all(not port_is_busy(port) for port in {*ports, *restarted_ports})
+
+
+# (spec) Requested result
+@pytest.mark.parametrize(("status", "trigger"), [(0, "save"), (3, "terminal"), (3, "remote")])
+def test_watched_service_waits_for_an_explicit_recovery_trigger(
+    tmp_path: Path, status: int, trigger: str,
+) -> None:
+    _watch_stack(tmp_path, "Api")
+    _exit_stack_service_on_signal(tmp_path, status)
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        api_port, web_port = _wait_for_stack(roadie)
+        api, web = _stack_pids(tmp_path)
+        os.kill(api, signal.SIGUSR1)
+        roadie.expect(f"api is down: exited with status {status}; waiting for changes".encode())
+        roadie.expect_no_output(rb"api is up:", 1.2)
+        assert _stack_pids(tmp_path) == (api, web)
+        assert not port_is_busy(api_port) and port_is_busy(web_port)
+        match trigger:
+            case "save":
+                (tmp_path / "mode.txt").write_text("fixed")
+            case "terminal":
+                roadie.send(b"r\n")
+            case "remote":
+                remote = _cli(tmp_path, "--restart", "api")
+                assert remote.returncode == 0, remote.stderr
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        new_api, same_web = _stack_pids(tmp_path)
+        assert new_api != api and same_web == web
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+@pytest.mark.parametrize(("watched", "status"), [(False, 3), (True, 0)])
+def test_unwatched_exit_and_requested_clean_exit_stop_the_stack(
+    tmp_path: Path, watched: bool, status: int,
+) -> None:
+    _watch_stack(tmp_path, *("Api", "Web") if watched else ("Api",))
+    _exit_stack_service_on_signal(tmp_path, status)
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        ports = _wait_for_stack(roadie)
+        os.kill(_stack_pids(tmp_path)[1], signal.SIGUSR1)
+        roadie.expect(rb"web exited" if status == 0 else rb"web failed: exited with status 3")
+        assert roadie.finish() == (1 if status else 0)
+    assert all(not port_is_busy(port) for port in ports)
+
+
+# (spec) Requested result
+def test_restart_without_a_name_includes_a_down_requested_service(tmp_path: Path) -> None:
+    _watch_stack(tmp_path, "Web")
+    _exit_stack_service_on_signal(tmp_path, 3)
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        _, web_port = _wait_for_stack(roadie)
+        web = _stack_pids(tmp_path)[1]
+        os.kill(web, signal.SIGUSR1)
+        roadie.expect(rb"web is down: exited with status 3; waiting for changes")
+        roadie.send(b"r\n")
+        roadie.expect(rb"web is up: http://127.0.0.1:" + str(web_port).encode())
+        assert _stack_pids(tmp_path)[1] != web
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+def test_watched_service_can_crash_during_its_rebuild(tmp_path: Path) -> None:
+    build = _watch_stack(tmp_path, "Api")
+    _exit_stack_service_on_signal(tmp_path, 3)
+    with socket.create_server(("127.0.0.1", 0)) as gate:
+        gate.settimeout(15)
+        _gate_bundle(build, gate.getsockname()[1])
+        with _pty_roadie(tmp_path, "--jobs", "2") as roadie:
+            api_port, web_port = _wait_for_stack(roadie)
+            api, web = _stack_pids(tmp_path)
+            (tmp_path / "mode.txt").write_text("blocking")
+            client, _ = gate.accept()
+            with client:
+                os.kill(api, signal.SIGUSR1)
+                roadie.expect(rb"api is down: exited with status 3; waiting for changes")
+                assert port_is_busy(web_port)
+                client.sendall(b"x")
+            roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+            new_api, same_web = _stack_pids(tmp_path)
+            assert new_api != api and same_web == web
+            roadie.send(b"q\n")
+            assert roadie.finish() == 0
 
 
 # (spec) Requested result
