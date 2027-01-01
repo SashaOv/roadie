@@ -48,9 +48,10 @@ from roadie.engine.records import (
     save_records,
     sweep_stale_state,
 )
+from roadie.engine.reload import StackReload
 from roadie.engine.report import Report
 from roadie.engine.root import project_root, use_project_root
-from roadie.engine.sources import LoadedSources
+from roadie.engine.sources import LoadedSources, SourcesChanged
 from roadie.engine.step import Composite, Step
 from roadie.system import tracing_error
 
@@ -62,6 +63,8 @@ class Run:
     _jobs: int
     _service_steps: tuple[Step[Any], ...]
     _rebuild: Callable[[Sequence[Step[Any]]], None] | None
+    _check_sources: Callable[[], None] | None
+    _stack_reload: StackReload | None
 
     def __init__(
         self,
@@ -73,6 +76,8 @@ class Run:
         self._values: dict[int, object] = {}
         self._service_steps = ()
         self._rebuild = None
+        self._check_sources = None
+        self._stack_reload = None
         self._jobs = jobs
         # (spec) Step values
         self.env: Mapping[str, str] = MappingProxyType(dict(env or {}))
@@ -265,6 +270,8 @@ class _Scheduler:
         enforce: bool = False,
         rebuild_from: "_Scheduler | None" = None,
         sources: LoadedSources | None = None,
+        prepare: bool = False,
+        stack_reload: StackReload | None = None,
     ) -> None:
         self.plan = plan
         self.run = run
@@ -272,6 +279,8 @@ class _Scheduler:
         self.enforce = enforce
         self._rebuild_from = rebuild_from
         self.sources = sources
+        self.prepare = prepare
+        self.stack_reload = stack_reload
         self.traces: dict[int, TraceCollector] = {}
         self.undeclared: dict[int, list[str]] = {}
         self._listed: set[Path] | None = None
@@ -377,8 +386,12 @@ class _Scheduler:
             sweep_stale_state(project_root())
             self.run_lock.release()
         self.progress.finished()
+        if self.sources is not None:
+            self.sources = LoadedSources.capture(self.sources.digests)
         self.run._service_steps = tuple(self.live.serving())
         self.run._rebuild = self._rebuild_services
+        self.run._check_sources = self._check_sources
+        self.run._stack_reload = self.stack_reload
         try:
             for step in self.run._service_steps:
                 if id(step) in self.plan.served:
@@ -394,6 +407,8 @@ class _Scheduler:
             return self.result[-1] if self.result else None
         finally:
             self.run._rebuild = None
+            self.run._check_sources = None
+            self.run._stack_reload = None
             self.run._service_steps = ()
 
     def _rebuild_services(self, services: Sequence[Step[Any]]) -> None:
@@ -439,7 +454,7 @@ class _Scheduler:
                 held.release()
 
     def _check_sources(self) -> None:
-        """Refuse to build with loaded code or settings that the files no longer hold."""
+        """Require a fresh process before building with changed Python files."""
         changed = self.sources.changed() if self.sources is not None else []
         if changed:
             root = project_root()
@@ -447,7 +462,7 @@ class _Scheduler:
                 str(path.relative_to(root) if path.is_relative_to(root) else path)
                 for path in changed
             )
-            raise RoadieError(f"{names} changed; stop and start Roadie to load the change")
+            raise SourcesChanged(names)
 
     def _check_build(self) -> None:
         if self.interrupted:
@@ -610,7 +625,7 @@ class _Scheduler:
             with self.condition:
                 self.outputs[id(step)] = step_fingerprint
             return
-        record = None if self.enforce else _matching(step, step_fingerprint)
+        record = None if self.enforce or self.prepare else _matching(step, step_fingerprint)
         composite_reused = (
             isinstance(step, Composite)
             and bool(step.steps)
@@ -692,7 +707,7 @@ class _Scheduler:
             self._fingerprints[id(step)] = step_fingerprint
         self.progress.built(step, elapsed)
         self._complete(step, missing, reused=not built or composite_reused)
-        if not step.serves and self.plan.requested == {id(step)}:
+        if not self.prepare and not step.serves and self.plan.requested == {id(step)}:
             if self.run_lock is not None:
                 sweep_stale_state(project_root())
                 self.run_lock.release()
@@ -745,6 +760,8 @@ def execute(
     report: Path | None = None,
     enforce: bool = False,
     sources: LoadedSources | None = None,
+    prepare: bool = False,
+    stack_reload: StackReload | None = None,
 ) -> object:
     if jobs < 1:
         raise RoadieError("--jobs must be at least 1")
@@ -770,6 +787,10 @@ def execute(
                     else:
                         requested = {id(step) for step in targets}
                         names = [step._label() for step in targets]
+                    parameter_steps = steps
+                    if prepare:
+                        steps, leading = _preparable(steps, leading)
+                        requested.intersection_update(id(step) for step in steps)
                     plan = _Plan.build(
                         steps, requested=requested, leading=leading, jobs=jobs, dry=dry
                     )
@@ -777,9 +798,9 @@ def execute(
                     progress = DryProgress() if dry else Progress(writer)
                     scheduler = _Scheduler(
                         plan, run, live, run_lock=held, progress=progress, enforce=enforce,
-                        sources=sources,
+                        sources=sources, prepare=prepare, stack_reload=stack_reload,
                     )
-                    return _run_steps(scheduler, parameters, names)
+                    return _run_steps(scheduler, parameters, names, parameter_steps)
             finally:
                 held.release()
         finally:
@@ -791,6 +812,7 @@ def _run_steps(
     scheduler: "_Scheduler",
     parameters: ParameterValues | None,
     names: list[str],
+    parameter_steps: Sequence[Step[Any]],
 ) -> object:
     plan = scheduler.plan
     steps = plan.steps
@@ -807,7 +829,7 @@ def _run_steps(
             bound = None
             try:
                 bound = bind_parameters(
-                    steps,
+                    parameter_steps,
                     parameters if parameters is not None else ParameterValues({}, {}),
                 )
                 progress.run_start(names, plan.jobs)
@@ -858,6 +880,18 @@ def _run_steps(
     if succeeded:
         progress.finished()
     return value
+
+
+def _preparable(steps: Sequence[Step[Any]], leading: int) -> tuple[list[Step[Any]], int]:
+    ready: set[int] = set()
+    selected: list[Step[Any]] = []
+    setup = 0
+    for index, step in enumerate(steps):
+        if not step.serves and _reusable(step) and all(id(item) in ready for item in step.dependencies()):
+            selected.append(step)
+            ready.add(id(step))
+            setup += index < leading
+    return selected, setup
 
 
 def _blockers(steps: Sequence[Step[Any]], requested: set[int]) -> dict[int, set[int]]:

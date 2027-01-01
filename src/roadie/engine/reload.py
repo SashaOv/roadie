@@ -1,0 +1,76 @@
+"""Prepare a replacement with fresh Python code, then swap the serving run."""
+
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from roadie.engine.errors import RoadieError
+from roadie.engine.process import track_process, untrack_process, wait_interruptibly
+from roadie.system import process_group_session, spawn_in_own_group, stop_process_tree
+
+PREPARE_OPTION = "--_roadie-prepare"
+REPLACEMENT_VARIABLE = "_ROADIE_STACK_REPLACEMENT"
+
+
+@dataclass
+class StackReload:
+    argv: tuple[str, ...]
+    first_option: int
+    cwd: Path
+    environment: dict[str, str]
+    ready: bool = False
+
+    @classmethod
+    def capture(cls) -> "StackReload":
+        argv = (sys.executable, *sys.orig_argv[1:])
+        return cls(argv, len(argv) - len(sys.argv) + 1, Path.cwd(), dict(os.environ))
+
+    def prepare(self) -> None:
+        arguments = (*self.argv[:self.first_option], PREPARE_OPTION, *self.argv[self.first_option:])
+        try:
+            child = spawn_in_own_group(
+                arguments, cwd=self.cwd, environment=self.environment, stdin=subprocess.DEVNULL,
+            )
+        except OSError as error:
+            raise RoadieError(f"cannot prepare the stack: {error.strerror or error}") from error
+        track_process(child, session=process_group_session())
+        try:
+            status = wait_interruptibly(child)
+        except BaseException:
+            try:
+                stop_process_tree(child)
+            except OSError as error:
+                print(f"cannot stop stack preparation: {error}", file=sys.stderr, flush=True)
+            raise
+        finally:
+            untrack_process(child)
+        if status:
+            raise RoadieError(f"stack preparation exited with status {status}")
+
+    def replace(self) -> None:
+        os.environ[REPLACEMENT_VARIABLE] = "1"
+        try:
+            os.chdir(self.cwd)
+            os.execv(self.argv[0], self.argv)
+        except OSError as error:
+            raise RoadieError(f"cannot start a fresh Roadie process: {error.strerror or error}") from error
+        finally:
+            os.environ.pop(REPLACEMENT_VARIABLE, None)
+
+
+@contextmanager
+def fresh_imports() -> Iterator[None]:
+    """Load edited modules even when a save kept their bytecode timestamp and size."""
+    previous_prefix, previous_write = sys.pycache_prefix, sys.dont_write_bytecode
+    sys.pycache_prefix = str(Path(tempfile.gettempdir()) / f"roadie-pycache-{uuid4().hex}")
+    sys.dont_write_bytecode = True
+    try:
+        yield
+    finally:
+        sys.pycache_prefix, sys.dont_write_bytecode = previous_prefix, previous_write

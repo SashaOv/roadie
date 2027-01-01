@@ -22,6 +22,7 @@ from roadie.engine.process import (
 )
 from roadie.engine.root import project_root
 from roadie.engine.serving import RestartRequests, serving_requests
+from roadie.engine.sources import SourcesChanged
 from roadie.engine.step import Step
 from roadie.system.terminal import TerminalInput
 
@@ -227,28 +228,16 @@ class Service(Step[Deployment]):
         self, run: "Run", services: tuple["Service", ...], selected: tuple["Service", ...],
         down: set[int],
     ) -> bool:
-        selected = tuple(step for step in selected if _can_restart(step, run[step]))
-        if not selected:
-            return False
-        names = ", ".join(step._label() for step in selected)
-        print(f"restarting {names}", flush=True)
         monitor = _RestartMonitor(_watched(run, services, down, run[self]))
-        rebuild = run._rebuild
-        assert rebuild is not None
+        swap = False
         try:
             with monitor.watch():
                 try:
-                    rebuild(selected)
-                except (Exception, SystemExit) as error:
-                    if interrupt_requested():
-                        raise KeyboardInterrupt from error
-                    print(error, file=sys.stderr, flush=True)
-                    print(f"{names} not restarted", flush=True)
-                else:
-                    for step in selected:
-                        if interrupt_requested():
-                            raise KeyboardInterrupt
-                        self._restart_one(step, run, down, monitor)
+                    if run._check_sources is not None:
+                        run._check_sources()
+                    self._restart_selected(run, selected, down, monitor)
+                except SourcesChanged as changed:
+                    swap = self._prepare_replacement(run, changed)
         except KeyboardInterrupt:
             if monitor.exited is None:
                 raise
@@ -256,7 +245,52 @@ class Service(Step[Deployment]):
             reset_interrupt()
             _finish_service_exit(*monitor.exited)
             return True
-        return False
+        if swap:
+            assert run._stack_reload is not None
+            run._stack_reload.ready = True
+        return swap
+
+    @staticmethod
+    def _prepare_replacement(run: "Run", changed: SourcesChanged) -> bool:
+        reload = run._stack_reload
+        if reload is None:
+            print(f"{changed} changed; stop and start Roadie to load the change", flush=True)
+            return False
+        print(f"{changed} changed; restarting the stack", flush=True)
+        try:
+            reload.prepare()
+        except Exception as error:
+            if interrupt_requested():
+                raise KeyboardInterrupt from error
+            print(error, file=sys.stderr, flush=True)
+            print("stack not restarted", flush=True)
+            return False
+        return True
+
+    def _restart_selected(
+        self, run: "Run", selected: tuple["Service", ...], down: set[int], monitor: _RestartMonitor,
+    ) -> None:
+        selected = tuple(step for step in selected if _can_restart(step, run[step]))
+        if not selected:
+            return
+        names = ", ".join(step._label() for step in selected)
+        print(f"restarting {names}", flush=True)
+        rebuild = run._rebuild
+        assert rebuild is not None
+        try:
+            rebuild(selected)
+        except SourcesChanged:
+            raise
+        except (Exception, SystemExit) as error:
+            if interrupt_requested():
+                raise KeyboardInterrupt from error
+            print(error, file=sys.stderr, flush=True)
+            print(f"{names} not restarted", flush=True)
+        else:
+            for step in selected:
+                if interrupt_requested():
+                    raise KeyboardInterrupt
+                self._restart_one(step, run, down, monitor)
 
     def _restart_one(
         self, step: "Service", run: "Run", down: set[int], monitor: _RestartMonitor,

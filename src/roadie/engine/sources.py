@@ -9,6 +9,10 @@ from pathlib import Path
 from roadie.engine.errors import RoadieError
 
 
+class SourcesChanged(RoadieError):
+    pass
+
+
 @dataclass(frozen=True)
 class LoadedSources:
     digests: Mapping[Path, str]
@@ -16,13 +20,14 @@ class LoadedSources:
     @classmethod
     def capture(cls, build_files: Mapping[Path, str]) -> "LoadedSources":
         """Add every imported module to the build files, hashed as they were loaded."""
-        digests: dict[Path, str] = {}
+        digests = dict(build_files)
         for module in list(sys.modules.values()):
             file = getattr(module, "__file__", None)
             if isinstance(file, str) and file.endswith(".py") and Path(file).is_file():
                 path = Path(file).resolve()
-                digests[path] = source_digest(path)
-        return cls({**digests, **build_files})
+                if path not in digests:
+                    digests[path] = source_digest(path)
+        return cls(digests)
 
     def changed(self) -> list[Path]:
         return [

@@ -1,7 +1,9 @@
 """Run results of a Roadie build file and the steps they depend on."""
 
 import os
+import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -9,8 +11,14 @@ from roadie.engine.errors import RoadieError
 from roadie.engine.graph import Graph, load
 from roadie.engine.lock import clean_project
 from roadie.engine.parameters import ParameterValues
-from roadie.engine.report import render_summary
-from roadie.engine.root import find_project_root
+from roadie.engine.reload import (
+    PREPARE_OPTION,
+    REPLACEMENT_VARIABLE,
+    StackReload,
+    fresh_imports,
+)
+from roadie.engine.report import Report, render_summary
+from roadie.engine.root import find_project_root, use_project_root
 from roadie.engine.run import execute
 from roadie.engine.serving import request_restart
 from roadie.engine.sources import LoadedSources
@@ -86,6 +94,7 @@ def run(
         bool,
         Parameter(name=["--list", "-l"], negative=False, help="List the build file's results, marking the default"),
     ] = False,
+    prepare: Annotated[bool, Parameter(name=PREPARE_OPTION, show=False, negative=False)] = False,
 ) -> None:
     """Run the named results of a build file, by default its default result."""
     try:
@@ -148,17 +157,21 @@ def run(
             return
         run_wide, ordered = _assignments(results)
         names = tuple(name for name, _own in ordered)
-        graph = load(directory, base_dir=base_dir)
+        invocation = StackReload.capture()
+        try:
+            graph = load(directory, base_dir=base_dir)
+        except (Exception, SystemExit):
+            if prepare and report is not None:
+                _report_load_failure(report, directory, names, jobs)
+            raise
         if list_results:
             default = graph.result()
             for name, step in graph.results.items():
                 print(f"{name}  # default" if step is default else name)
             return
         targets = _targets(graph, names)
-        sources = (
-            LoadedSources.capture(graph.build_files)
-            if any(step.serves for step in targets) else None
-        )
+        serving = not prepare and not dry_run and any(step.serves for step in targets)
+        sources = LoadedSources.capture(graph.build_files) if serving else None
         steps, leading = graph.scheduled(names)
         own = (
             {id(step): params for step, (_name, params) in zip(targets, ordered, strict=True)}
@@ -182,7 +195,11 @@ def run(
             report=report,
             enforce=enforce,
             sources=sources,
+            prepare=prepare,
+            stack_reload=invocation if serving else None,
         )
+        if invocation.ready:
+            invocation.replace()
     except RoadieError as error:
         raise SystemExit(str(error)) from error
 
@@ -191,6 +208,16 @@ def _build_directory(file: Path) -> Path:
     if not file.exists():
         raise RoadieError(f"build file does not exist: {file}")
     return file.parent if file.is_file() else file
+
+
+def _report_load_failure(report: Path, directory: Path, names: tuple[str, ...], jobs: int) -> None:
+    with use_project_root(find_project_root(directory.resolve())):
+        writer = Report(report)
+        try:
+            writer.run_start(list(names), jobs)
+            writer.run_end("failed", 0)
+        finally:
+            writer.close()
 
 
 def _assignments(
@@ -230,4 +257,7 @@ def _targets(graph: Graph, results: tuple[str, ...]) -> list[Step[Any]]:
 
 
 def main() -> None:
-    app()
+    replacing = os.environ.pop(REPLACEMENT_VARIABLE, None) is not None
+    use_fresh_imports = replacing or PREPARE_OPTION in sys.argv[1:]
+    with fresh_imports() if use_fresh_imports else nullcontext():
+        app()

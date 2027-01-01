@@ -554,10 +554,20 @@ input stops reading commands.
 
 A restart takes the run lock, fingerprints and builds the selected services'
 non-service prerequisites, and releases the lock. If a build fails, the stack
-continues running. The serving run keeps the code and settings it loaded, so
-when a build file or an imported Python module has changed since, the restart
-fails with `<files> changed; stop and start Roadie to load the change`, and the
-stack continues running.
+continues running. If a loaded Python file changed, `r`, `r <name>` and
+`--restart` print `<files> changed; restarting the stack` and prepare the
+whole stack in a fresh Roadie process while the old one serves. Preparation
+uses the same run arguments and null standard input. It takes the run lock
+and builds reusable steps whose dependencies can also be prepared. Services
+and their consumers build after the swap. Preparation rebuilds these steps
+with the newly loaded Python code so the replacement can reuse their records.
+If preparation fails, Roadie prints the failure and `stack not restarted`.
+If it succeeds, Roadie tears down the old run and replaces itself, keeping
+the PID, terminal and process group. Services use their preferred ports when
+they are free. With `--enforce`, the replacement builds every step again.
+Ctrl-C and SIGTERM stop both the preparation and the old stack. With
+`--report`, the preparation and replacement each record their own run.
+
 A service that keeps the default `restart` and whose deployment holds no
 command from `_start_cmd` prints `<name> not restarted: its deployment has no
 saved command` and is not stopped. Otherwise Roadie stops each selected service and calls

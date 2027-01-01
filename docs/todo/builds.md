@@ -2585,7 +2585,7 @@ events; Windows; and Niva's move, which is Niva's change.
 - [x] **R20.11: Let a step extend a deployment and keep it restartable**.
   Decisions 20 and 21, with the spec. Tests: a subclass with its own fields
   restarts with them; its cleanup in `stop` runs once, when the run ends.
-- [ ] **R20.12: Restart the stack in a fresh process after a build-file edit**.
+- [x] **R20.12: Restart the stack in a fresh process after a build-file edit**.
   Decisions 22 to 25 and 27, with the spec; replaces the refusal. Tests: an
   edited step's code, a built-in step's setting, an imported module and an
   included file each take effect; a service added and one removed; a syntax

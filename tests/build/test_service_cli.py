@@ -235,9 +235,9 @@ def _stack_pids(root: Path) -> tuple[int, int]:
 def _wait_for_stack(roadie: _PtyRoadie) -> tuple[int, int]:
     web = int(roadie.expect(rb"web is up: http://127.0.0.1:(\d+)")[1])
     # The initial API command is printed before the web service becomes ready.
-    api = re.search(rb"stack\.py api (\d+)", roadie.output)
-    assert api is not None
-    return int(api[1]), web
+    api = re.findall(rb"stack\.py api (\d+)", roadie.output)
+    assert api
+    return int(api[-1]), web
 
 
 def _cli(root: Path, *args: str, parent: int | None = None) -> subprocess.CompletedProcess[str]:
@@ -581,56 +581,151 @@ def test_restart_keeps_deployment_fields_and_cleans_up_once(
 
 # (spec) Requested result
 # (spec) Reusing a step
-@pytest.mark.parametrize("edited", ["build.py", "helper.py", "sub/build.py"])
-def test_restart_refuses_any_edit_to_a_loaded_file(tmp_path: Path, edited: str) -> None:
-    """A setting, which no step's code hash covers, counts as much as a step's code."""
+@pytest.mark.parametrize("edited", ["code", "setting", "helper.py", "sub/build.py"])
+def test_restart_loads_edits_and_reuses_prepared_steps(tmp_path: Path, edited: str) -> None:
     _write_stack(tmp_path)
-    (tmp_path / "helper.py").write_text("VALUE = 1\n")
+    helper = tmp_path / "helper.py"
+    helper.write_text("VALUE = 'old helper'\n")
     write_build(
         tmp_path / "sub",
-        "class Other(Step[None]):\n    def build(self, run):\n        return None\n\nother = Other()\n",
+        "class Label(Step[str]):\n    def build(self, run):\n        return 'old sub'\n\nlabel = Label()\n",
     )
     build = tmp_path / "build.py"
     build.write_text(
-        "import sys\nfrom pathlib import Path\n"
+        "import sys\nfrom pathlib import Path\nfrom roadie.build import Check, include\n"
         "sys.path.insert(0, str(Path(__file__).parent))\nimport helper\n"
-        + build.read_text() + "\nincluded = include('sub')\n"
+        "included = include('sub')\n"
+        "before = Check(sys.executable, '-c', \"from pathlib import Path; "
+        "Path('setting.txt').write_text('old setting')\")\n"
+        + build.read_text().replace(
+            "mode: Attribute[Files]", "mode: Attribute[Files]\n    label: Attribute[Step[str]]",
+        ).replace(
+            "artifact.write_text(mode)",
+            "artifact.write_text(f'old code: {helper.VALUE}: {run[self.label]}: {mode}')",
+        ).replace(
+            'Bundle(Files("mode.txt"))', 'Bundle(Files("mode.txt"), included.label)',
+        ).replace("web = default_step(Web(api))", "web = default_step(Web(api, before))").replace(
+            "api: Attribute[Api]", "api: Attribute[Api]\n    before: Attribute[Check]",
+        )
     )
+    with _pty_roadie(tmp_path, "--jobs", "2", "--report", "run.jsonl") as roadie:
+        ports = _wait_for_stack(roadie)
+        pids = _stack_pids(tmp_path)
+        path = build if edited in ("code", "setting") else tmp_path / edited
+        label = {"helper.py": "helper", "sub/build.py": "sub"}.get(edited, edited)
+        old_timestamp = path.stat()
+        path.write_text(path.read_text().replace(f"old {label}", f"new {label}"))
+        if edited == "helper.py":
+            # Even a same-size save with the old timestamp must ignore cached bytecode.
+            os.utime(path, ns=(old_timestamp.st_atime_ns, old_timestamp.st_mtime_ns))
+            remote = _cli(tmp_path, "--restart", "api")
+            assert remote.returncode == 0, remote.stderr
+        else:
+            roadie.send(b"r api\n")
+        roadie.expect(re.escape(str(path.relative_to(tmp_path)).encode()) + rb" changed; restarting the stack")
+        roadie.expect(rb"built bundle")
+        roadie.expect(rb"reused bundle")
+        new_ports = _wait_for_stack(roadie)
+        assert all(port_is_busy(port) for port in new_ports)
+        assert all(old != new for old, new in zip(pids, _stack_pids(tmp_path), strict=True))
+        if edited == "setting":
+            assert (tmp_path / "setting.txt").read_text() == "new setting"
+        else:
+            assert f"new {label}" in (tmp_path / "target/roadie/bundle.txt").read_text()
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+    assert all(not port_is_busy(port) for port in {*ports, *new_ports})
+    events = [json.loads(line) for line in (tmp_path / "run.jsonl").read_text().splitlines()]
+    assert sum(event["event"] == "run-start" for event in events) == 3
+    assert sum(event["event"] == "run-end" for event in events) == 3
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("failure", ["syntax", "step"])
+def test_failed_preparation_keeps_both_running_services(tmp_path: Path, failure: str) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    with _pty_roadie(tmp_path, "--report", "run.jsonl") as roadie:
+        ports = _wait_for_stack(roadie)
+        pids = _stack_pids(tmp_path)
+        build.write_text(build.read_text() + ("def invalid(\n" if failure == "syntax" else "# edit\n"))
+        (tmp_path / "mode.txt").write_text("broken")
+        roadie.send(b"r\n")
+        roadie.expect(rb"build.py changed; restarting the stack")
+        roadie.expect(rb"SyntaxError" if failure == "syntax" else rb"bundle failed: broken edit")
+        roadie.expect(rb"stack not restarted")
+        assert _stack_pids(tmp_path) == pids
+        assert all(port_is_busy(port) for port in ports)
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+    events = [json.loads(line) for line in (tmp_path / "run.jsonl").read_text().splitlines()]
+    assert [event["outcome"] for event in events if event["event"] == "run-end"] == [
+        "failed", "interrupted",
+    ]
+
+
+# (spec) Requested result
+def test_replacement_builds_service_consumers_after_swapping_the_stack(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    original = build.read_text().replace(
+        "web = default_step(Web(api))",
+        "@dataclass(eq=False)\n"
+        "class BackendReady(Step[str]):\n"
+        "    api: Attribute[Api]\n"
+        "    def build(self, run):\n"
+        "        pid = run[self.api].process.pid\n"
+        "        self.resolve('ready.pid').write_text(str(pid))\n"
+        "        return str(pid)\n\n"
+        "ready = BackendReady(api)\n"
+        "web = default_step(Web(ready))",
+    ).replace("api: Attribute[Api]\n\n    def build", "api: Attribute[Step[str]]\n\n    def build")
+    # The requested service changes its backend's name as a result of the edit.
     with _pty_roadie(tmp_path) as roadie:
         _wait_for_stack(roadie)
-        pids = _stack_pids(tmp_path)
-        path = tmp_path / edited
-        original = path.read_text()
-        path.write_text(original + "\nSETTING = 2\n")
+        original_api, original_web = _stack_pids(tmp_path)
+        build.write_text(original.replace('"stack.py", "api"', '"stack.py", "new_api"').replace(
+            "api = Api(bundle)\n", "new_api = Api(bundle)\n",
+        ).replace("BackendReady(api)", "BackendReady(new_api)"))
         roadie.send(b"r\n")
-        roadie.expect(edited.encode() + rb" changed; stop and start Roadie to load the change")
-        roadie.expect(rb"api not restarted")
-        assert _stack_pids(tmp_path) == pids
-        path.write_text(original)
-        roadie.send(b"r\n")
-        roadie.expect(rb"api is up")
+        roadie.expect(rb"build.py changed; restarting the stack")
+        roadie.expect(rb"built bundle")
+        roadie.expect(rb"reused bundle")
+        roadie.expect(rb"build new_api")
+        roadie.expect(rb"build ready")
+        roadie.expect(rb"web is up:")
+        new_api = int((tmp_path / "new_api.pid").read_text())
+        assert new_api != original_api
+        assert int((tmp_path / "ready.pid").read_text()) == new_api
+        assert _stack_pids(tmp_path)[1] != original_web
+        with pytest.raises(ProcessLookupError):
+            os.kill(original_api, 0)
         roadie.send(b"q\n")
         assert roadie.finish() == 0
 
 
 # (spec) Requested result
-def test_restart_refuses_code_edited_since_it_was_loaded(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stop", ["keyboard", "sigterm"])
+def test_interrupt_stops_stack_and_preparation(tmp_path: Path, stop: str) -> None:
     _write_stack(tmp_path)
     build = tmp_path / "build.py"
-    artifact = tmp_path / "target" / "roadie" / "bundle.txt"
     with _pty_roadie(tmp_path) as roadie:
-        _wait_for_stack(roadie)
-        pids = _stack_pids(tmp_path)
-        build.write_text(build.read_text().replace("write_text(mode)", "write_text('edited ' + mode)"))
-        (tmp_path / "mode.txt").write_text("next")
+        ports = _wait_for_stack(roadie)
+        build.write_text(build.read_text().replace(
+            "print('waiting in bundle', flush=True)",
+            "print('waiting in bundle', __import__('os').getpid(), flush=True)",
+        ))
+        (tmp_path / "mode.txt").write_text("blocking")
         roadie.send(b"r\n")
-        roadie.expect(rb"build.py changed; stop and start Roadie to load the change")
-        roadie.expect(rb"api not restarted")
-        assert _stack_pids(tmp_path) == pids
-        roadie.send(b"q\n")
+        program = roadie.expect(rb"waiting in bundle (\d+)\r?\n")
+        if stop == "keyboard":
+            roadie.send(b"\x03")
+        else:
+            os.kill(roadie.pid, signal.SIGTERM)
         assert roadie.finish() == 0
-    assert _cli(tmp_path, "bundle").returncode == 0
-    assert artifact.read_text() == "edited next"
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(program.group(1)), 0)
+    assert all(not port_is_busy(port) for port in ports)
 
 
 # (spec) Requested result
