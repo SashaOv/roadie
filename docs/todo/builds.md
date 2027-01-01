@@ -2610,7 +2610,7 @@ events; Windows; and Niva's move, which is Niva's change.
   Decisions 34 and 35, with the spec. Tests: statuses 0 and 3; a save, `r` and
   `--restart` each bring it back; no start without one; a service without the
   setting ends the run; a crash during a rebuild.
-- [ ] **R20.17: Edit a running stack through the CLI**.
+- [x] **R20.17: Edit a running stack through the CLI**.
   A test runs the real `roadie` on a temporary project with a `web` service
   over an `api` built from a source file. Nothing is typed. A broken save
   leaves `api` serving the old content, a good one serves the new content at

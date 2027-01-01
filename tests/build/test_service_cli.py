@@ -1031,8 +1031,9 @@ def test_watched_service_can_crash_during_its_rebuild(tmp_path: Path) -> None:
             assert roadie.finish() == 0
 
 
-# (spec) Requested result
-def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path) -> None:
+def _write_http_stack(
+    root: Path, api_port: int, web_port: int | None = None, *, watch: bool = False,
+) -> Path:
     server = (
         "import os, sys\n"
         "from http.server import BaseHTTPRequestHandler\n"
@@ -1047,55 +1048,65 @@ def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path)
         "with Server(('127.0.0.1', int(sys.argv[1])), Handler) as server:\n"
         "    server.serve_forever()\n"
     )
-    source = tmp_path / "api.py"
+    source = root / "api.py"
     source.write_text("message = 'old'\n" + server)
-    (tmp_path / "web.py").write_text("message = __import__('sys').argv[2]\n" + server)
+    (root / "web.py").write_text("message = ' '.join(__import__('sys').argv[2:]).strip()\n" + server)
+    write_build(
+        root,
+        "import sys\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass(eq=False)\n"
+        "class Program(File):\n"
+        "    inputs: Attribute[Files]\n"
+        "    def build(self, run):\n"
+        "        source = self.resolve('api.py')\n"
+        "        contents = source.read_text()\n"
+        "        compile(contents, str(source), 'exec')\n"
+        "        result = run.artifact(self, '.py')\n"
+        "        result.write_text(contents)\n"
+        "        return result\n"
+        "@dataclass(eq=False)\n"
+        "class Api(HttpService):\n"
+        f"    restart_on_save = {watch!r}\n"
+        "    program: Attribute[Program]\n"
+        "    preferred: Attribute[int]\n"
+        "    def build(self, run):\n"
+        "        return self._start_on_port(\n"
+        "            lambda port: ((sys.executable, str(run[self.program]), str(port)), None),\n"
+        "            preferred=self.preferred, timeout=5,\n"
+        "        )\n"
+        "@dataclass(eq=False)\n"
+        "class Web(HttpService):\n"
+        "    api: Attribute[Api]\n"
+        "    preferred: Attribute[int | None]\n"
+        f"    setting: Attribute[str] = {'old web' if watch else ''!r}\n"
+        "    def build(self, run):\n"
+        "        return self._start_on_port(\n"
+        "            lambda port: ((sys.executable, 'web.py', str(port), run[self.api].url, self.setting), None),\n"
+        "            preferred=self.preferred, timeout=5,\n"
+        "        )\n"
+        "program = Program(Files('api.py'))\n"
+        f"api = Api(program, {api_port})\n"
+        f"web = Web(api, {web_port})\n",
+    )
+    return source
 
-    def sample(url: str) -> tuple[int, str]:
-        with urllib.request.urlopen(url, timeout=3) as response:
-            pid, message = response.read().decode().split(" ", 1)
-        return int(pid), message
 
+def _sample(url: str) -> tuple[int, str]:
+    with urllib.request.urlopen(url, timeout=3) as response:
+        pid, message = response.read().decode().split(" ", 1)
+    return int(pid), message
+
+
+# (spec) Requested result
+def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path) -> None:
     with socket.socket() as held:
         held.bind(("127.0.0.1", 0))
         held.listen()
         preferred = held.getsockname()[1]
         held.settimeout(3)
-        write_build(
-            tmp_path,
-            "import sys\n"
-            "from dataclasses import dataclass\n"
-            "@dataclass(eq=False)\n"
-            "class Program(File):\n"
-            "    inputs: Attribute[Files]\n"
-            "    def build(self, run):\n"
-            "        source = self.resolve('api.py')\n"
-            "        contents = source.read_text()\n"
-            "        compile(contents, str(source), 'exec')\n"
-            "        result = run.artifact(self, '.py')\n"
-            "        result.write_text(contents)\n"
-            "        return result\n"
-            "@dataclass(eq=False)\n"
-            "class Api(HttpService):\n"
-            "    program: Attribute[Program]\n"
-            "    preferred: Attribute[int]\n"
-            "    def build(self, run):\n"
-            "        return self._start_on_port(\n"
-            "            lambda port: ((sys.executable, str(run[self.program]), str(port)), None),\n"
-            "            preferred=self.preferred, timeout=5,\n"
-            "        )\n"
-            "@dataclass(eq=False)\n"
-            "class Web(HttpService):\n"
-            "    api: Attribute[Api]\n"
-            "    def build(self, run):\n"
-            "        return self._start_on_port(\n"
-            "            lambda port: ((sys.executable, 'web.py', str(port), run[self.api].url), None),\n"
-            "            timeout=5,\n"
-            "        )\n"
-            "program = Program(Files('api.py'))\n"
-            f"api = Api(program, {preferred})\n"
-            "web = Web(api)\n",
-        )
+        source = _write_http_stack(tmp_path, preferred)
+        original = source.read_text()
         with _pty_roadie(tmp_path, "--jobs", "2", "web") as roadie:
             fallback = int(roadie.expect(
                 rb"port " + str(preferred).encode() + rb" is in use; trying (\d+)"
@@ -1103,8 +1114,8 @@ def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path)
             assert fallback != preferred
             web_url = roadie.expect(rb"web is up: (http://127.0.0.1:\d+)")[1].decode()
             api_url = f"http://127.0.0.1:{fallback}"
-            api_pid, message = sample(api_url)
-            web_pid, upstream = sample(web_url)
+            api_pid, message = _sample(api_url)
+            web_pid, upstream = _sample(web_url)
             assert message == "old" and upstream == api_url
             # Drain Roadie's completed probe, then show the original listener still accepts.
             probe, _ = held.accept()
@@ -1120,26 +1131,90 @@ def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path)
             source.write_text("def broken(\n")
             roadie.send(b"r\n")
             roadie.expect(rb"api not restarted")
-            assert sample(api_url) == (api_pid, "old")
-            assert sample(web_url) == (web_pid, api_url)
+            assert _sample(api_url) == (api_pid, "old")
+            assert _sample(web_url) == (web_pid, api_url)
 
-            source.write_text("message = 'new'\n" + server)
+            source.write_text(original.replace("message = 'old'", "message = 'new'"))
             roadie.send(b"r\n")
             roadie.expect(rb"api is up: " + re.escape(api_url.encode()))
-            next_pid, message = sample(api_url)
+            next_pid, message = _sample(api_url)
             assert next_pid != api_pid and message == "new"
-            assert sample(web_url) == (web_pid, api_url)
+            assert _sample(web_url) == (web_pid, api_url)
 
             answer = _cli(tmp_path, "--restart", "api")
             assert answer.returncode == 0, answer.stderr
             assert answer.stdout == f"asked run {roadie.pid} to restart api\n"
             roadie.expect(rb"api is up: " + re.escape(api_url.encode()))
-            newest_pid, message = sample(api_url)
+            newest_pid, message = _sample(api_url)
             assert newest_pid != next_pid and message == "new"
-            assert sample(web_url) == (web_pid, api_url)
+            assert _sample(web_url) == (web_pid, api_url)
 
             force_kill_pid(newest_pid)
             roadie.expect(rb"api failed: exited with status -9")
             assert roadie.finish() == 1
             assert not port_is_busy(fallback)
             assert not port_is_busy(int(web_url.rsplit(":", 1)[1]))
+
+
+# (spec) Requested result
+def test_saving_and_recovering_a_running_stack_through_the_cli(tmp_path: Path) -> None:
+    with (
+        socket.create_server(("127.0.0.1", 0)) as api_socket,
+        socket.create_server(("127.0.0.1", 0)) as web_socket,
+    ):
+        api_port = api_socket.getsockname()[1]
+        web_port = web_socket.getsockname()[1]
+        source = _write_http_stack(tmp_path, api_port, web_port, watch=True)
+    api_url = f"http://127.0.0.1:{api_port}"
+    web_url = f"http://127.0.0.1:{web_port}"
+    build = tmp_path / "build.py"
+    original_source = source.read_text()
+    original_build = build.read_text()
+
+    with _headless_roadie(tmp_path, "--jobs", "2", "web") as roadie:
+        ready = rb"web is up: " + re.escape(web_url.encode())
+        api_ready = rb"api is up: " + re.escape(api_url.encode())
+        roadie.expect(ready + rb" \(watching for changes, h for help, Ctrl-C to stop\)")
+        api, initial = _sample(api_url)
+        web, setting = _sample(web_url)
+        assert initial == "old" and setting == f"{api_url} old web"
+
+        source.write_text("def broken(\n")
+        roadie.expect(rb"changed: api.py")
+        roadie.expect(rb"waiting for changes")
+        assert _sample(api_url) == (api, "old")
+        assert _sample(web_url) == (web, setting)
+
+        source.write_text(original_source.replace("message = 'old'", "message = 'new'"))
+        roadie.expect(api_ready)
+        updated_api, content = _sample(api_url)
+        assert updated_api != api and content == "new"
+        assert _sample(web_url) == (web, setting)
+
+        force_kill_pid(updated_api)
+        roadie.expect(rb"api is down: exited with status -9; waiting for changes")
+        assert _sample(web_url) == (web, setting)
+        source.write_text(original_source.replace("message = 'old'", "message = 'recovered'"))
+        roadie.expect(api_ready)
+        recovered_api, content = _sample(api_url)
+        assert recovered_api != updated_api and content == "recovered"
+
+        build.write_text(original_build + "\ndef broken(\n")
+        roadie.expect(rb"build.py changed; restarting the stack")
+        roadie.expect(rb"stack not restarted")
+        assert _sample(api_url) == (recovered_api, "recovered")
+        assert _sample(web_url) == (web, setting)
+
+        build.write_text(original_build.replace("old web", "new web"))
+        roadie.expect(ready)
+        swapped_api, content = _sample(api_url)
+        swapped_web, updated_setting = _sample(web_url)
+        assert swapped_api != recovered_api and content == "recovered"
+        assert swapped_web != web and updated_setting == f"{api_url} new web"
+        registry = tmp_path / "target/roadie/serving" / f"{roadie.pid}.json"
+        assert registry.is_file()
+
+        os.kill(roadie.pid, signal.SIGTERM)
+        assert roadie.finish() == 0
+        assert not registry.exists()
+    assert not port_is_busy(api_port) and not port_is_busy(web_port)

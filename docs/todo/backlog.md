@@ -23,12 +23,6 @@ bullet, except the input-enforcement design, which is moved whole.
 - A build file names modules; every manifest with its own version in a
   module's tree, down to any nested module, follows the module's version or
   has none; vendored manifests can be left out.
-- A dev stack restarts a service when one of its declared inputs is saved: it
-  builds first, so a failed build leaves the service up, and quick saves cause
-  one rebuild. A setting on the service in the build file turns this on. It
-  needs R20's restart.
-- In a stack that restarts on save, a service that crashes leaves the stack up.
-  Roadie says it is down and starts it again after the next relevant save.
 - Niva, when it upgrades Roadie past R20: take the backend as a service of
   `dev`, and drop the port swap in `WebDevServer` and the Vite plugin
   `jammer/web/dev-backend.ts` with its `b` and `q` keys, which no longer get
