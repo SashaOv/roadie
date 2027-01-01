@@ -15,10 +15,10 @@ from dotenv import dotenv_values
 from roadie.engine.enforce import (
     built_files,
     declared_files,
-    listed_project_files,
     undeclared_reads,
 )
 from roadie.engine.errors import RoadieError, StepFailed
+from roadie.engine.files import listed_files
 from roadie.engine.fingerprint import fingerprint
 from roadie.engine.inputs import run_scope
 from roadie.engine.lock import HeldLock, acquire_run_lock
@@ -238,9 +238,13 @@ class _Scheduler:
         self._announced = False
         self._announce_lock = threading.RLock()
 
-    def _listed_files(self) -> set[Path]:
+    def _listed_files(self, step: Step[Any]) -> set[Path]:
         if self._listed is None:
-            self._listed = listed_project_files(project_root())
+            try:
+                self._listed = set(listed_files(project_root()))
+            except RoadieError as error:
+                self.progress.failed(step)
+                raise StepFailed(step._label(), str(error)) from error
         return self._listed
 
     def _check(self, step: Step[Any]) -> list[str]:
@@ -256,7 +260,7 @@ class _Scheduler:
             written=collector.written,
             declared=declared_files(step),
             built=built_files(values, step),
-            listed=self._listed_files(),
+            listed=self._listed_files(step),
             root=project_root(),
         )
 
@@ -562,8 +566,9 @@ class _Scheduler:
             with self.condition:
                 self.live.add(dependency, value)
                 self.started.add(id(dependency))
+            missing = self._check(dependency)
             self.progress.built(dependency, elapsed)
-            self._complete(dependency, self._check(dependency))
+            self._complete(dependency, missing)
 
 
 def execute(

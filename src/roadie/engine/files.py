@@ -77,21 +77,24 @@ def _relative_to_root(directory: Path, root: Path) -> Path | None:
 
 
 def _git_list(root: Path, directory: Path, spec: str) -> list[Path]:
-    completed = subprocess.run(
-        [
-            "git",
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            spec,
-        ],
-        cwd=root,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                spec,
+            ],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as error:
+        raise RoadieError(f"cannot read {directory}: {error.strerror or error}") from error
     text = completed.stderr.decode(errors="replace")
     warnings = [line for line in text.splitlines() if line.startswith("warning:")]
     if warnings:

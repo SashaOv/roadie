@@ -2,11 +2,13 @@
 
 import _thread
 import json
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from support import execute, git_init, tracing_only
@@ -229,6 +231,46 @@ def _empty_trace(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the command directly, leaving the trace log empty on any platform."""
     monkeypatch.setattr("roadie.engine.run.tracing_error", lambda: None)
     monkeypatch.setattr("roadie.engine.process.traced_command", lambda args, log: args)
+
+
+# (spec) Enforcing declared inputs
+@pytest.mark.parametrize("reason", ["cannot open the Git index", "cannot start git"])
+def test_a_failed_git_listing_fails_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _empty_trace: None, reason: str
+) -> None:
+    root = _project(tmp_path)
+    path = root / "declared.txt"
+    monkeypatch.setattr("roadie.engine.process.parse_trace", lambda text: ({path}, set()))
+    run = subprocess.run
+
+    def fail_listing(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if args[:2] == ["git", "ls-files"]:
+            if reason == "cannot start git":
+                raise OSError(reason)
+            return subprocess.CompletedProcess(args, 1, b"", reason.encode())
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_listing)
+    step = _located(Reader(_read_script(path.name), Files(path.name)), "a", root)
+    with pytest.raises(StepFailed) as caught:
+        execute([step], root=root, enforce=True)
+    assert str(caught.value) == f"a failed: cannot read {root}: {reason}"
+    assert "a" not in load_records(root, root)
+
+
+# (spec) Enforcing declared inputs
+def test_enforcement_lists_files_outside_a_work_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    _empty_trace: None,
+) -> None:
+    root = tmp_path.resolve()
+    path = root / "undeclared.txt"
+    path.write_text("undeclared")
+    monkeypatch.setattr("roadie.engine.process.parse_trace", lambda text: ({path}, set()))
+    step = _located(Reader(_read_script(path.name)), "a", root)
+    with pytest.raises(RoadieError, match="undeclared reads in 1 steps: a"):
+        execute([step], root=root, enforce=True)
+    assert "a reads files it does not declare: undeclared.txt" in capsys.readouterr().out
 
 
 # (spec) Enforcing declared inputs

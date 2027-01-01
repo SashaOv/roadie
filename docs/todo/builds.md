@@ -2155,7 +2155,7 @@ tracing refusals have one home, the engine.
 - [x] **R19.2: Move the Files listing into the engine.** Decision 2. No
   behaviour change; the existing `Files`, `CargoPackage`, `NodeEnv` and
   layering tests pass unchanged.
-- [ ] **R19.3: Enforce against the Files listing.** Decision 3 and the spec
+- [x] **R19.3: Enforce against the Files listing.** Decision 3 and the spec
   sentence. Test: patch `git ls-files` to exit non-zero; the step fails with
   `cannot read`. A non-git project still enforces.
 - [ ] **R19.4: Keep the enforcement refusals in the engine.** Decisions 4

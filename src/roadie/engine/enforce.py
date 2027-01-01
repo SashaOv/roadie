@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -74,43 +73,6 @@ def _expand_path(path: Path, built: set[Path]) -> None:
                 built.add(child)
             else:
                 stack.append(child)
-
-
-def listed_project_files(root: Path) -> set[Path]:
-    """Files the `Files` listing lists under the project root.
-
-    In a git work tree those are the tracked and untracked, not ignored,
-    files `git ls-files` names; otherwise every file under the root.
-    """
-    completed = None
-    try:
-        completed = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
-            cwd=root,
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
-        completed = None
-    if completed is not None and completed.returncode == 0:
-        names = [item for item in completed.stdout.decode().split("\0") if item]
-        return {root / name for name in names}
-    listed: set[Path] = set()
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            children = list(current.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if child.name == ".git" and child.is_dir() and not child.is_symlink():
-                continue
-            if child.is_symlink() or not child.is_dir():
-                listed.add(child)
-            else:
-                stack.append(child)
-    return listed
 
 
 def undeclared_reads(

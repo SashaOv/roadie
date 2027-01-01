@@ -647,6 +647,10 @@ the listed paths are compared resolved. A path the same trace also
 opens for writing is the program's own output, and is not checked.
 Ignored files, files outside the project root, directory listings,
 `stat`, and files executed but never opened are not checked.
+Enforcement uses the same listing as `Files`, walking the project
+directory outside a git work tree. If the listing fails, the step
+records nothing and fails under the Failures rules with
+`<name> failed: cannot read <path>: <reason>`.
 
 A step declares a file when an input covers it or a dependency built
 it. An input covers the files `Input.declared_files(base_dir)`
