@@ -1,5 +1,6 @@
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -24,8 +25,13 @@ from roadie.build import (
     Service,
     Step,
 )
+from roadie.engine import step
 from roadie.engine.errors import StepFailed
-from roadie.engine.process import RunningProcess, available_port
+from roadie.engine.process import (
+    RunningProcess,
+    ServerExitedBeforeReady,
+    available_port,
+)
 from roadie.engine.run import Run
 
 
@@ -306,3 +312,104 @@ def test_http_service_waits_on_root_unless_it_sets_health_path(
     with pytest.raises(RuntimeError, match="stopped"):
         Checked().build(Run())
     assert seen == ["/", "/health"]
+
+
+# (spec) Step helpers
+@pytest.mark.parametrize("preferred_busy", [False, True, "closed"])
+def test_start_on_preferred_port(
+    preferred_busy: bool | str, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        preferred = listener.getsockname()[1]
+        if preferred_busy is True:
+            listener.listen()
+        elif preferred_busy == "closed":
+            listener.listen()
+            listener.close()
+        else:
+            listener.close()
+        server = fake_server(None)
+        alternate = available_port()
+        candidates = iter((preferred, alternate))
+        monkeypatch.setattr(step, "available_port", lambda: next(candidates))
+        ports: list[int] = []
+
+        def command(port: int) -> tuple[tuple[str, ...], dict[str, str]]:
+            ports.append(port)
+            script = (
+                "import os, socket, sys; s = socket.socket(); "
+                "assert os.environ['PORT'] == sys.argv[1]; "
+                "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen()\n"
+                "while True: s.accept()[0].close()"
+            )
+            return (sys.executable, "-c", script, str(port)), {"PORT": str(port)}
+
+        launched = server._start_on_port(command, preferred=preferred, attempts=1, timeout=5)
+        try:
+            expected = alternate if preferred_busy is True else preferred
+            assert launched.url == f"http://127.0.0.1:{expected}"
+            assert ports == [expected]
+            assert ("is in use; trying" in capsys.readouterr().out) is (preferred_busy is True)
+        finally:
+            launched.stop()
+
+
+# (spec) Step helpers
+@pytest.mark.parametrize(
+    ("busy_status", "statuses", "result"),
+    [(9, [9, None], "success"), (None, [9, None], "success"),
+     (9, [7], "exit"), (9, [9, 9, 9], "cap"), (None, [None], "timeout")],
+)
+def test_port_retries_only_startup_collisions(
+    busy_status: int | None, statuses: list[int | None], result: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    class Api(HttpService):
+        health_path = "/health"
+
+        def build(self, run: Run) -> RunningProcess:
+            return self._start_on_port(
+                lambda port: (("serve", str(port)), {"PORT": str(port)}),
+                busy_status=busy_status,
+            )
+
+    class Process:
+        args = ("serve",)
+
+    server = Api()
+    server.name = "api"
+    candidates = iter((101, 101, 102, 103))
+    seen: list[int] = []
+    monkeypatch.setattr(step, "available_port", lambda: next(candidates))
+    monkeypatch.setattr(step, "port_is_busy", lambda port: port == 101)
+
+    def start(
+        command: step.Command, *, port: int, timeout: float, health_path: str | None,
+    ) -> RunningProcess:
+        assert command.environment == {"PORT": str(port)}
+        assert command.args == ("serve", str(port))
+        assert health_path == "/health"
+        status = statuses[len(seen)]
+        seen.append(port)
+        if status is not None:
+            raise ServerExitedBeforeReady(Process(), status)
+        if result == "timeout":
+            raise SystemExit("serve did not start")
+        return RunningProcess(Process(), f"http://127.0.0.1:{port}")
+
+    monkeypatch.setattr(step.Command, "start", start)
+    if result == "success":
+        assert server.build(Run()).url == "http://127.0.0.1:102"
+    elif result == "cap":
+        with pytest.raises(StepFailed, match="api failed: no free port in 3 attempts: serve exited"):
+            server.build(Run())
+    elif result == "exit":
+        with pytest.raises(ServerExitedBeforeReady, match="exited with status 7"):
+            server.build(Run())
+    else:
+        with pytest.raises(SystemExit, match="serve did not start"):
+            server.build(Run())
+    assert seen == list(range(101, 101 + len(statuses)))
+    assert capsys.readouterr().out.count("is in use; trying") == len(statuses) - 1

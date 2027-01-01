@@ -2362,7 +2362,7 @@ helpers, which is Niva's change.
   messages are unchanged. Test: the process has exited while another listener
   answers on the port; the start fails with `exited with status <n> before
   becoming ready`.
-- [ ] **R20.2: Start a service on a free port.**
+- [x] **R20.2: Start a service on a free port.**
   Decisions 1 to 5 and 7, with the spec's Step helpers sentence. Tests: the
   preferred port is free; it is busy; it was busy and its listener has
   closed; `busy_status` retries; the port is taken during the start with no

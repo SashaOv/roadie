@@ -720,6 +720,8 @@ unique to the step and the suffix, and creates its parent directory.
 `_cmd` runs it to completion, and `_start_cmd` starts
 a server and returns a `RunningProcess` once it is ready. The docstrings of
 `Command.run` and `Command.start` specify output, options, and readiness.
+`_start_on_port` chooses a free port, calls a function for the command and
+environment at that port, and retries port collisions as its docstring describes.
 A command that cannot start fails with `<step> failed: cannot run <program>:
 <reason>`, where `<reason>` is the error's text without its filename.
 

@@ -2,7 +2,7 @@ import itertools
 import subprocess
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import get_annotations as inspect_annotations
 from pathlib import Path
@@ -24,9 +24,15 @@ from typing import (
 from pydantic import TypeAdapter
 
 from roadie.engine.config import base_directory, loading_directory
-from roadie.engine.errors import RoadieError
+from roadie.engine.errors import RoadieError, StepFailed
 from roadie.engine.inputs import Input, digest
-from roadie.engine.process import Command, RunningProcess
+from roadie.engine.process import (
+    Command,
+    RunningProcess,
+    ServerExitedBeforeReady,
+    available_port,
+    port_is_busy,
+)
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format, get_annotations
@@ -180,6 +186,56 @@ class Step[T](ABC):
         return self._command(args, environment).start(
             port=port, timeout=timeout, health_path=health_path
         )
+
+    # (spec) Step helpers
+    def _start_on_port(
+        self,
+        command: Callable[[int], tuple[Sequence[str], Mapping[str, str] | None]],
+        *,
+        preferred: int | None = None,
+        attempts: int = 3,
+        busy_status: int | None = None,
+        timeout: float = 120,
+        health_path: str | None = None,
+    ) -> RunningProcess:
+        """Start with the preferred port if free, then retry collisions on fresh ports.
+
+        Call `command(port)` for the arguments and environment of each attempt.
+        An exit before readiness counts as a collision if it has `busy_status`,
+        or, without a status configured, if the port now accepts connections.
+        Roadie does not check the listener's owner: a competing program that
+        answers while the child is still alive can satisfy the readiness probe.
+        """
+        if attempts < 1:
+            raise ValueError("attempts must be at least 1")
+        previous = preferred if preferred is not None and port_is_busy(preferred) else None
+        tried = {previous} if previous is not None else set()
+        for attempt in range(1, attempts + 1):
+            if attempt == 1 and preferred is not None and previous is None:
+                port = preferred
+            else:
+                port = available_port()
+                while port in tried:
+                    port = available_port()
+            tried.add(port)
+            if previous is not None:
+                print(f"port {previous} is in use; trying {port}", flush=True)
+            args, environment = command(port)
+            try:
+                return self._start_cmd(
+                    *args, port=port, environment=environment,
+                    timeout=timeout, health_path=health_path,
+                )
+            except ServerExitedBeforeReady as error:
+                collision = port_is_busy(port) if busy_status is None else error.status == busy_status
+                if not collision:
+                    raise
+                if attempt == attempts:
+                    raise StepFailed(
+                        self._label(), f"no free port in {attempts} attempts: {error}"
+                    ) from error
+                previous = port
+        raise AssertionError("port attempts exhausted")
 
     def _command(self, args: tuple[str, ...], environment: Mapping[str, str] | None) -> Command:
         return Command(
