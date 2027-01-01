@@ -432,12 +432,14 @@ def test_other_process_restarts_without_a_build_file_or_run_lock(tmp_path: Path)
         assert registry.is_file()
         assert not (tmp_path / "target/roadie/build.record.json").exists()
 
+        loaded = (tmp_path / "build.py").read_text()
         write_build(tmp_path, "raise AssertionError('the other process loaded the build file')\n")
         held = acquire_run_lock(tmp_path)
         try:
             result = _cli(tmp_path, "--restart", "api")
             assert result.returncode == 0, result.stderr
             assert result.stdout == f"asked run {roadie.pid} to restart api\n"
+            (tmp_path / "build.py").write_text(loaded)
             roadie.expect(rb"waiting for another roadie run")
             assert _stack_pids(tmp_path) == (api, web)
         finally:
@@ -500,6 +502,90 @@ def test_remote_restart_removes_registration_of_a_killed_run(tmp_path: Path) -> 
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+
+
+# (spec) Requested result
+def test_restart_leaves_a_service_without_a_saved_command_up(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    returned = "return self._start_on_port(\n            lambda port: ((sys.executable, \"stack.py\", \"api\""
+    assert _STACK.count(returned) == 1
+    build.write_text(
+        build.read_text()
+        .replace(returned, returned.replace("return", "server =", 1))
+        .replace(
+            "timeout=5,\n        )\n",
+            "timeout=5,\n        )\n"
+            "        return RunningProcess(server.process, server.url, server.readers)\n",
+            1,
+        )
+    )
+    with _pty_roadie(tmp_path) as roadie:
+        api, _ = _wait_for_stack(roadie)
+        pids = _stack_pids(tmp_path)
+        for command in (b"r\n", b"r api\n"):
+            roadie.send(command)
+            roadie.expect(rb"api not restarted: its deployment has no saved command")
+        roadie.send(b"s\n")
+        roadie.expect(rb"api up: ")
+        assert port_is_busy(api)
+        assert _stack_pids(tmp_path) == pids
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+# (spec) Reusing a step
+@pytest.mark.parametrize("edited", ["build.py", "helper.py", "sub/build.py"])
+def test_restart_refuses_any_edit_to_a_loaded_file(tmp_path: Path, edited: str) -> None:
+    """A setting, which no step's code hash covers, counts as much as a step's code."""
+    _write_stack(tmp_path)
+    (tmp_path / "helper.py").write_text("VALUE = 1\n")
+    write_build(
+        tmp_path / "sub",
+        "class Other(Step[None]):\n    def build(self, run):\n        return None\n\nother = Other()\n",
+    )
+    build = tmp_path / "build.py"
+    build.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).parent))\nimport helper\n"
+        + build.read_text() + "\nincluded = include('sub')\n"
+    )
+    with _pty_roadie(tmp_path) as roadie:
+        _wait_for_stack(roadie)
+        pids = _stack_pids(tmp_path)
+        path = tmp_path / edited
+        original = path.read_text()
+        path.write_text(original + "\nSETTING = 2\n")
+        roadie.send(b"r\n")
+        roadie.expect(edited.encode() + rb" changed; stop and start Roadie to load the change")
+        roadie.expect(rb"api not restarted")
+        assert _stack_pids(tmp_path) == pids
+        path.write_text(original)
+        roadie.send(b"r\n")
+        roadie.expect(rb"api is up")
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+def test_restart_refuses_code_edited_since_it_was_loaded(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    artifact = tmp_path / "target" / "roadie" / "bundle.txt"
+    with _pty_roadie(tmp_path) as roadie:
+        _wait_for_stack(roadie)
+        pids = _stack_pids(tmp_path)
+        build.write_text(build.read_text().replace("write_text(mode)", "write_text('edited ' + mode)"))
+        (tmp_path / "mode.txt").write_text("next")
+        roadie.send(b"r\n")
+        roadie.expect(rb"build.py changed; stop and start Roadie to load the change")
+        roadie.expect(rb"api not restarted")
+        assert _stack_pids(tmp_path) == pids
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+    assert _cli(tmp_path, "bundle").returncode == 0
+    assert artifact.read_text() == "edited next"
 
 
 # (spec) Requested result

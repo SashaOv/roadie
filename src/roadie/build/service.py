@@ -227,6 +227,9 @@ class Service(Step[Deployment]):
         self, run: "Run", services: tuple["Service", ...], selected: tuple["Service", ...],
         down: set[int],
     ) -> bool:
+        selected = tuple(step for step in selected if _can_restart(step, run[step]))
+        if not selected:
+            return False
         names = ", ".join(step._label() for step in selected)
         print(f"restarting {names}", flush=True)
         monitor = _RestartMonitor(_watched(run, services, down, run[self]))
@@ -318,6 +321,16 @@ class HttpService(Service):
             timeout=timeout,
             health_path=self.health_path if health_path is None else health_path,
         )
+
+
+def _can_restart(step: Service, value: Deployment) -> bool:
+    """Say so and return False, before anything stops, when `value` cannot start again."""
+    if type(step).restart is not Service.restart or (
+        isinstance(value, RunningProcess) and value.restartable
+    ):
+        return True
+    print(f"{step._label()} not restarted: its deployment has no saved command", flush=True)
+    return False
 
 
 def _watched(

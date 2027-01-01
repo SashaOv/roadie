@@ -95,6 +95,10 @@ class RunningProcess:
         for reader in self.readers:
             reader.join()
 
+    @property
+    def restartable(self) -> bool:
+        return self._launch is not None
+
     def restart(self, label: str) -> "RunningProcess":
         """Start the stopped process again with its original launch settings."""
         launch = self._launch
@@ -456,7 +460,8 @@ def interrupt_on_terminate() -> Generator[None]:
     """
 
     def raise_interrupt(_number: int, _frame: object) -> None:
-        request_stop()
+        # Only raise, as Ctrl-C does: the code that catches it announces and stops.
+        # Printing here fails when the signal arrives during another print.
         raise KeyboardInterrupt
 
     previous = signal.signal(signal.SIGTERM, raise_interrupt)

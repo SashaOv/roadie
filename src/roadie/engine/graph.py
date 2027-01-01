@@ -11,6 +11,7 @@ from typing import Any
 from roadie.engine.config import file_settings, root_env
 from roadie.engine.errors import RoadieError
 from roadie.engine.root import find_project_root, use_project_root
+from roadie.engine.sources import source_digest
 from roadie.engine.step import Composite, Step, is_reserved
 
 BUILD_FILE = "build.py"
@@ -24,6 +25,7 @@ class Graph:
     default: Step[Any] | None = None
     setup_step: Step[Any] | None = None
     env_paths: tuple[Path, ...] = ()
+    build_files: Mapping[Path, str] = field(default_factory=dict)
 
     # (spec) Command line
     def result(self, name: str | None = None) -> Step[Any]:
@@ -98,6 +100,7 @@ class _Session:
     loading: list[Path] = field(default_factory=list)
     marks: dict[Path, list[Step[Any]]] = field(default_factory=dict)
     setups: dict[Path, list[Step[Any]]] = field(default_factory=dict)
+    build_files: dict[Path, str] = field(default_factory=dict)
 
 
 _session: ContextVar[_Session | None] = ContextVar("roadie_session", default=None)
@@ -218,6 +221,7 @@ def _load(session: _Session, build_file: Path) -> Graph:
             root_file=session.root_file,
         ),
     ):
+        session.build_files[build_file] = source_digest(build_file)
         namespace = runpy.run_path(str(build_file), run_name=f"roadie:{build_file}")
         collected_env = root_env() if build_file == session.root_file else ()
     results = {
@@ -237,6 +241,7 @@ def _load(session: _Session, build_file: Path) -> Graph:
         default=default,
         setup_step=marked_setup,
         env_paths=collected_env,
+        build_files=session.build_files,
     )
     session.graphs[build_file] = graph
     return graph

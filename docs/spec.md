@@ -554,7 +554,13 @@ input stops reading commands.
 
 A restart takes the run lock, fingerprints and builds the selected services'
 non-service prerequisites, and releases the lock. If a build fails, the stack
-continues running. Otherwise Roadie stops each selected service and calls
+continues running. The serving run keeps the code and settings it loaded, so
+when a build file or an imported Python module has changed since, the restart
+fails with `<files> changed; stop and start Roadie to load the change`, and the
+stack continues running.
+A service that keeps the default `restart` and whose deployment holds no
+command from `_start_cmd` prints `<name> not restarted: its deployment has no
+saved command` and is not stopped. Otherwise Roadie stops each selected service and calls
 `Service.restart(run, value)`. The default relaunches the command with its
 original environment, port and readiness check. A service whose launch
 fails stays down and can be restarted again. Rebuilds emit step events in

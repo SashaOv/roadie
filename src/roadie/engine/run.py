@@ -50,6 +50,7 @@ from roadie.engine.records import (
 )
 from roadie.engine.report import Report
 from roadie.engine.root import project_root, use_project_root
+from roadie.engine.sources import LoadedSources
 from roadie.engine.step import Composite, Step
 from roadie.system import tracing_error
 
@@ -263,12 +264,14 @@ class _Scheduler:
         progress: Progress,
         enforce: bool = False,
         rebuild_from: "_Scheduler | None" = None,
+        sources: LoadedSources | None = None,
     ) -> None:
         self.plan = plan
         self.run = run
         self.live = live
         self.enforce = enforce
         self._rebuild_from = rebuild_from
+        self.sources = sources
         self.traces: dict[int, TraceCollector] = {}
         self.undeclared: dict[int, list[str]] = {}
         self._listed: set[Path] | None = None
@@ -417,6 +420,7 @@ class _Scheduler:
         previous_before_stop = set_before_stop(lambda: self.report_interrupt(rebuild))
         try:
             with run_scope():
+                self._check_sources()
                 rebuild.schedule()
             if interrupt_requested():
                 raise KeyboardInterrupt
@@ -433,6 +437,17 @@ class _Scheduler:
             finally:
                 set_before_stop(previous_before_stop)
                 held.release()
+
+    def _check_sources(self) -> None:
+        """Refuse to build with loaded code or settings that the files no longer hold."""
+        changed = self.sources.changed() if self.sources is not None else []
+        if changed:
+            root = project_root()
+            names = ", ".join(
+                str(path.relative_to(root) if path.is_relative_to(root) else path)
+                for path in changed
+            )
+            raise RoadieError(f"{names} changed; stop and start Roadie to load the change")
 
     def _check_build(self) -> None:
         if self.interrupted:
@@ -729,6 +744,7 @@ def execute(
     leading: int = 0,
     report: Path | None = None,
     enforce: bool = False,
+    sources: LoadedSources | None = None,
 ) -> object:
     if jobs < 1:
         raise RoadieError("--jobs must be at least 1")
@@ -760,7 +776,8 @@ def execute(
                     live = _Live(run, plan.blockers)
                     progress = DryProgress() if dry else Progress(writer)
                     scheduler = _Scheduler(
-                        plan, run, live, run_lock=held, progress=progress, enforce=enforce
+                        plan, run, live, run_lock=held, progress=progress, enforce=enforce,
+                        sources=sources,
                     )
                     return _run_steps(scheduler, parameters, names)
             finally:

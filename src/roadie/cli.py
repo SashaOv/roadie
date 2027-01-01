@@ -13,6 +13,7 @@ from roadie.engine.report import render_summary
 from roadie.engine.root import find_project_root
 from roadie.engine.run import execute
 from roadie.engine.serving import request_restart
+from roadie.engine.sources import LoadedSources
 from roadie.engine.step import Step
 from roadie.system.terminal import without_background_stdin
 
@@ -154,6 +155,10 @@ def run(
                 print(f"{name}  # default" if step is default else name)
             return
         targets = _targets(graph, names)
+        sources = (
+            LoadedSources.capture(graph.build_files)
+            if any(step.serves for step in targets) else None
+        )
         steps, leading = graph.scheduled(names)
         own = (
             {id(step): params for step, (_name, params) in zip(targets, ordered, strict=True)}
@@ -176,6 +181,7 @@ def run(
             leading=leading,
             report=report,
             enforce=enforce,
+            sources=sources,
         )
     except RoadieError as error:
         raise SystemExit(str(error)) from error

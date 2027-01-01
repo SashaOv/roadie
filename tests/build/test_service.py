@@ -1,3 +1,4 @@
+import io
 import os
 import signal
 import socket
@@ -8,6 +9,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from support import (
@@ -262,6 +264,29 @@ def test_sigterm_while_a_requested_service_is_up_exits_0(capsys: pytest.CaptureF
     output = capsys.readouterr().out
     assert "server is up: http://127.0.0.1:9 (Ctrl-C to stop)" in output
     assert "server exited" not in output
+
+
+# (spec) Requested result
+@posix_only
+def test_sigterm_during_a_print_stops_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment = FakeDeployment(interrupt=True)
+    written: list[bytes] = []
+
+    class Output(io.RawIOBase):
+        def writable(self) -> bool:
+            return True
+
+        def write(self, data: Any) -> int:
+            first = not any(b"is up" in chunk for chunk in written)
+            written.append(bytes(data))
+            if first and b"is up" in written[-1]:
+                signal.raise_signal(signal.SIGTERM)
+            return len(data)
+
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(Output()), encoding="utf-8"))
+    execute([fake_server(deployment)])
+    assert deployment.stopped is True
+    assert b"interrupted: stopping server" in b"".join(written)
 
 
 # (spec) Requested result
