@@ -2398,7 +2398,7 @@ helpers, which is Niva's change.
   Decisions 18 and 19, with the spec's Command line. Tests: each failure; two
   serving runs and `--pid`; `ROADIE_RUN_PID`; the file of a killed run;
   `--clean` while serving.
-- [ ] **R20.9: Drive a two-service stack through the CLI.**
+- [x] **R20.9: Drive a two-service stack through the CLI.**
   A test runs the real `roadie` in a pseudo-terminal on a temporary project.
   Its `web` service takes an `api` service, whose program is a built file.
   `api` prefers a port the test holds, so it starts on another and the test's
@@ -2409,6 +2409,8 @@ helpers, which is Niva's change.
   The backlog's port item is deleted.
 
 **Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R20.build.log`
+
+**Evidence.** `~/.local/state/onespec/roadie-f230d5b2/R20.evidence.log`
 
 ## Backlog
 

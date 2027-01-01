@@ -4,9 +4,11 @@ import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -498,3 +500,117 @@ def test_remote_restart_removes_registration_of_a_killed_run(tmp_path: Path) -> 
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+
+
+# (spec) Requested result
+def test_two_service_stack_rebuilds_and_restarts_through_the_cli(tmp_path: Path) -> None:
+    server = (
+        "import os, sys\n"
+        "from http.server import BaseHTTPRequestHandler\n"
+        "from socketserver import TCPServer\n"
+        "class Server(TCPServer):\n"
+        "    allow_reuse_address = True\n"
+        "class Handler(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(f'{os.getpid()} {message}'.encode())\n"
+        "with Server(('127.0.0.1', int(sys.argv[1])), Handler) as server:\n"
+        "    server.serve_forever()\n"
+    )
+    source = tmp_path / "api.py"
+    source.write_text("message = 'old'\n" + server)
+    (tmp_path / "web.py").write_text("message = __import__('sys').argv[2]\n" + server)
+
+    def sample(url: str) -> tuple[int, str]:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            pid, message = response.read().decode().split(" ", 1)
+        return int(pid), message
+
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        preferred = held.getsockname()[1]
+        held.settimeout(3)
+        write_build(
+            tmp_path,
+            "import sys\n"
+            "from dataclasses import dataclass\n"
+            "@dataclass(eq=False)\n"
+            "class Program(File):\n"
+            "    inputs: Attribute[Files]\n"
+            "    def build(self, run):\n"
+            "        source = self.resolve('api.py')\n"
+            "        contents = source.read_text()\n"
+            "        compile(contents, str(source), 'exec')\n"
+            "        result = run.artifact(self, '.py')\n"
+            "        result.write_text(contents)\n"
+            "        return result\n"
+            "@dataclass(eq=False)\n"
+            "class Api(HttpService):\n"
+            "    program: Attribute[Program]\n"
+            "    preferred: Attribute[int]\n"
+            "    def build(self, run):\n"
+            "        return self._start_on_port(\n"
+            "            lambda port: ((sys.executable, str(run[self.program]), str(port)), None),\n"
+            "            preferred=self.preferred, timeout=5,\n"
+            "        )\n"
+            "@dataclass(eq=False)\n"
+            "class Web(HttpService):\n"
+            "    api: Attribute[Api]\n"
+            "    def build(self, run):\n"
+            "        return self._start_on_port(\n"
+            "            lambda port: ((sys.executable, 'web.py', str(port), run[self.api].url), None),\n"
+            "            timeout=5,\n"
+            "        )\n"
+            "program = Program(Files('api.py'))\n"
+            f"api = Api(program, {preferred})\n"
+            "web = Web(api)\n",
+        )
+        with _pty_roadie(tmp_path, "--jobs", "2", "web") as roadie:
+            fallback = int(roadie.expect(
+                rb"port " + str(preferred).encode() + rb" is in use; trying (\d+)"
+            )[1])
+            assert fallback != preferred
+            web_url = roadie.expect(rb"web is up: (http://127.0.0.1:\d+)")[1].decode()
+            api_url = f"http://127.0.0.1:{fallback}"
+            api_pid, message = sample(api_url)
+            web_pid, upstream = sample(web_url)
+            assert message == "old" and upstream == api_url
+            # Drain Roadie's completed probe, then show the original listener still accepts.
+            probe, _ = held.accept()
+            with probe:
+                probe.settimeout(3)
+                assert probe.recv(1) == b""
+            with socket.create_connection(("127.0.0.1", preferred), timeout=3) as test_client:
+                connection, _ = held.accept()
+                with connection:
+                    connection.sendall(b"x")
+                    assert test_client.recv(1) == b"x"
+
+            source.write_text("def broken(\n")
+            roadie.send(b"r\n")
+            roadie.expect(rb"api not restarted")
+            assert sample(api_url) == (api_pid, "old")
+            assert sample(web_url) == (web_pid, api_url)
+
+            source.write_text("message = 'new'\n" + server)
+            roadie.send(b"r\n")
+            roadie.expect(rb"api is up: " + re.escape(api_url.encode()))
+            next_pid, message = sample(api_url)
+            assert next_pid != api_pid and message == "new"
+            assert sample(web_url) == (web_pid, api_url)
+
+            answer = _cli(tmp_path, "--restart", "api")
+            assert answer.returncode == 0, answer.stderr
+            assert answer.stdout == f"asked run {roadie.pid} to restart api\n"
+            roadie.expect(rb"api is up: " + re.escape(api_url.encode()))
+            newest_pid, message = sample(api_url)
+            assert newest_pid != next_pid and message == "new"
+            assert sample(web_url) == (web_pid, api_url)
+
+            force_kill_pid(newest_pid)
+            roadie.expect(rb"api failed: exited with status -9")
+            assert roadie.finish() == 1
+            assert not port_is_busy(fallback)
+            assert not port_is_busy(int(web_url.rsplit(":", 1)[1]))
