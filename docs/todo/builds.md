@@ -2368,7 +2368,7 @@ helpers, which is Niva's change.
   closed; `busy_status` retries; the port is taken during the start with no
   `busy_status`; another status does not retry; the cap is reached; the
   environment follows the port; `HttpService` keeps its `health_path`.
-- [ ] **R20.3: End the run when any live service exits.**
+- [x] **R20.3: End the run when any live service exits.**
   Decisions 8 and 9, with the spec's Requested result section. Tests: a
   service the served one depends on exits with 0 and with 3; the others are
   torn down; Ctrl-C and SIGTERM still end the wait with exit 0; a deployment

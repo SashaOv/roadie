@@ -261,6 +261,54 @@ def test_requested_service_exit_status(status: int, capsys: pytest.CaptureFixtur
 
 
 # (spec) Requested result
+@pytest.mark.parametrize("status", [0, 3])
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_requested_service_watches_its_dependency(
+    status: int, jobs: int, capsys: pytest.CaptureFixture[str],
+) -> None:
+    dependency = FakeDeployment(status=status)
+    foreground = FakeDeployment(status=0)
+    sibling = FakeDeployment(status=0)
+    api = fake_server(dependency)
+    api.name = "api"
+    other = fake_server(sibling)
+    other.name = "other"
+
+    @dataclass(eq=False)
+    class Web(Service):
+        api: Attribute[Service]
+        other: Attribute[Service]
+
+        def build(self, run: Run) -> RunningProcess:
+            assert not dependency.waiting.is_set()
+            return foreground
+
+    web = Web(api, other)
+    web.name = "web"
+    if status == 0:
+        execute([api, other, web], jobs=jobs)
+        assert "api exited" in capsys.readouterr().out
+    else:
+        with pytest.raises(StepFailed, match="api failed: exited with status 3"):
+            execute([api, other, web], jobs=jobs)
+    assert all(value.stopped for value in (dependency, foreground, sibling))
+
+
+# (spec) Requested result
+def test_requested_deployment_without_a_process_is_not_watched() -> None:
+    class DeploymentWithoutProcess:
+        url = "http://127.0.0.1:9"
+        stopped: bool = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    deployment = DeploymentWithoutProcess()
+    execute([fake_server(deployment)])
+    assert deployment.stopped
+
+
+# (spec) Requested result
 def test_cli_ctrl_c_on_a_requested_service_exits_0(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_build(
         tmp_path,

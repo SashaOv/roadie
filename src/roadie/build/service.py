@@ -7,7 +7,6 @@ from roadie.engine.process import (
     RunningProcess,
     interrupt_requested,
     note_interrupt,
-    wait_interruptibly,
 )
 from roadie.engine.step import Step
 
@@ -34,10 +33,11 @@ class Service(Step[Deployment]):
     can be reused without it running.
 
     As the requested result, a service prints `<name> is up: <url> (Ctrl-C to
-    stop)` and waits on its process. Ctrl-C and SIGTERM end the wait. A process
-    that exits with status 0 prints `<name> exited`; any other status fails the
-    step with `exited with status <n>`. A deployment without a `process` is not
-    waited on. A service may be requested only once per run. A service that is
+    stop)` and watches each live service. Ctrl-C and SIGTERM end the wait. A
+    process that exits with status 0 prints `<name> exited`; any other status
+    fails the step with `exited with status <n>`. The run then tears down the
+    other services. A deployment without a `process` is not watched.
+    A service may be requested only once per run. A service that is
     not a requested result starts with standard input from the null device.
     """
 
@@ -55,21 +55,28 @@ class Service(Step[Deployment]):
     def serve(self, run: "Run", value: Deployment) -> None:
         name = self._label()
         print(f"{name} is up: {getattr(value, 'url', '')} (Ctrl-C to stop)", flush=True)
-        process = getattr(value, "process", None)
-        if process is None:
-            return
         try:
-            status = wait_interruptibly(process)
+            watching = [
+                (step._label(), process)
+                for step in run._service_steps or (self,)
+                if (process := getattr(value if step is self else run[step], "process", None))
+                is not None
+            ]
+            while watching and not interrupt_requested():
+                for service, process in watching:
+                    try:
+                        status = process.wait(timeout=0.1 / len(watching))
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if interrupt_requested():
+                        note_interrupt()
+                    elif status == 0:
+                        print(f"{service} exited", flush=True)
+                    else:
+                        raise StepFailed(service, f"exited with status {status}")
+                    return
         except KeyboardInterrupt:
             note_interrupt()
-            return
-        if interrupt_requested():
-            note_interrupt()
-            return
-        if status == 0:
-            print(f"{name} exited", flush=True)
-            return
-        raise StepFailed(name, f"exited with status {status}")
 
 
 # (spec) Step kinds

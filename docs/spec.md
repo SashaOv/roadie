@@ -532,6 +532,11 @@ It builds the union of their plans, each shared step once, and serves each
 requested result whose kind serves. A class that sets `once_per_run`, as
 `Service` does, may be requested once in that run.
 
+While a requested service serves, Roadie watches every live service that has
+a process. When one exits, Roadie tears down the others. Status 0 prints
+`<name> exited` and succeeds. Any other status fails with `<name> failed:
+exited with status <n>`. The watch begins after the build has finished.
+
 ### Run report
 
 `--report PATH` opens `PATH` for appending and writes one JSON object per

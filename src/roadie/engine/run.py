@@ -56,6 +56,8 @@ _records = threading.Lock()
 
 
 class Run:
+    _service_steps: tuple[Step[Any], ...]
+
     def __init__(
         self,
         *,
@@ -63,6 +65,7 @@ class Run:
         env: Mapping[str, str] | None = None,
     ) -> None:
         self._values: dict[int, object] = {}
+        self._service_steps = ()
         # (spec) Step values
         self.env: Mapping[str, str] = MappingProxyType(dict(env or {}))
         self.reused: set[int] = set()
@@ -99,6 +102,7 @@ class Run:
 class _Plan:
     steps: tuple[Step[Any], ...]
     requested: frozenset[int]
+    served: frozenset[int]
     leading: int
     jobs: int
     dry: bool
@@ -123,6 +127,7 @@ class _Plan:
         return cls(
             steps=tuple(steps),
             requested=frozenset(requested),
+            served=frozenset(id(step) for step in steps if id(step) in requested and step.serves),
             leading=leading,
             jobs=jobs,
             dry=dry,
@@ -317,6 +322,25 @@ class _Scheduler:
                 raise KeyboardInterrupt
             return self.result[-1] if self.result else None
 
+    def serve(self) -> object:
+        if self.run_lock is not None:
+            sweep_stale_state(project_root())
+            self.run_lock.release()
+        self.progress.finished()
+        self.run._service_steps = tuple(self.live.serving())
+        try:
+            for step in self.run._service_steps:
+                if id(step) in self.plan.served:
+                    try:
+                        step.serve(self.run, self.run[step])
+                    except (KeyboardInterrupt, StepFailed):
+                        raise
+                    except BaseException as error:
+                        raise StepFailed(step._label(), _reason(error)) from error
+            return self.result[-1] if self.result else None
+        finally:
+            self.run._service_steps = ()
+
     def _work(self, *, propagate: bool) -> None:
         token = None
 
@@ -401,7 +425,10 @@ class _Scheduler:
                         self.finished.add(id(step))
                         if id(step) in self.plan.requested and step in self.live:
                             self.result.append(self.run[step])
-                        expired = [] if self.failures else self.live.take_due(self.finished)
+                        expired = (
+                            [] if self.failures
+                            else self.live.take_due(self.finished - self.plan.served)
+                        )
                         self.condition.notify_all()
                     _teardown(expired)
             finally:
@@ -527,18 +554,10 @@ class _Scheduler:
             _remember(step, step_fingerprint, output, value, run=self.run, built=built)
         self.progress.built(step, elapsed)
         self._complete(step, missing, reused=not built or composite_reused)
-        if id(step) in self.plan.requested and (
-            step.serves or self.plan.requested.issubset({id(step)})
-        ):
-            # A served result, such as a dev server, outlives the run and must not
-            # keep the lock. The total is printed first, so a server does not hide it.
-            # With several results, release when the one that serves is ready, or
-            # when the only requested result is kept.
+        if not step.serves and self.plan.requested == {id(step)}:
             if self.run_lock is not None:
                 sweep_stale_state(project_root())
                 self.run_lock.release()
-            if step.serves:
-                self.progress.finished()
             step.serve(self.run, value)
         return output
 
@@ -673,6 +692,8 @@ def _run_steps(
                 if isinstance(progress, DryProgress):
                     progress.render_plan(steps)
                     return None
+                if plan.served:
+                    value = scheduler.serve()
                 succeeded = True
             except KeyboardInterrupt:
                 outcome = "interrupted"
