@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
+import pytest
 from support import git_init, run_roadie, tracing_only, write_build
+
+from roadie import cli
 
 
 def _source(outside: Path, declare_undeclared: bool = False) -> str:
@@ -32,6 +35,28 @@ gen = Gen()
 a = Check(sys.executable, "-c", {script_a!r}, inputs=({declared}, gen))
 b = Check(sys.executable, "-c", {script_b!r}, inputs=(Files("declared.txt"),))
 """
+
+
+# (spec) Command line
+def test_cli_loads_the_build_file_before_refusing_dry_enforcement(tmp_path: Path) -> None:
+    write_build(
+        tmp_path,
+        'from pathlib import Path\nPath(__file__).with_name("loaded").touch()\nnote = Check("echo")\n',
+    )
+    with pytest.raises(SystemExit, match="--enforce does not apply to --dry"):
+        cli.run(file=tmp_path, enforce=True, dry_run=True)
+    assert (tmp_path / "loaded").is_file()
+    assert not (tmp_path / "target" / "roadie").exists()
+
+
+# (spec) Command line
+def test_cli_refuses_enforcement_when_cleaning(tmp_path: Path) -> None:
+    state = tmp_path / "target" / "roadie"
+    state.mkdir(parents=True)
+    (state / "keep").write_text("sentinel")
+    with pytest.raises(SystemExit, match="--enforce does not apply to --clean"):
+        cli.run(file=tmp_path, enforce=True, clean=True)
+    assert (state / "keep").read_text() == "sentinel"
 
 
 # (spec) Enforcing declared inputs

@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 from support import execute, git_init, tracing_only
 
-from roadie import cli
 from roadie.build import Attribute, Directory, File, Files, Step
 from roadie.engine.errors import RoadieError, StepFailed
 from roadie.engine.records import load_records
@@ -383,34 +382,19 @@ def test_another_failure_skips_the_check(
 
 # (spec) Command line
 # (spec) Enforcing declared inputs
-def test_enforce_refuses_dry_and_clean_before_anything_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("dry", "message"),
+    [(True, "--enforce does not apply to --dry"), (False, "--enforce needs Linux")],
+)
+def test_execute_refuses_enforcement_before_taking_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry: bool, message: str
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "build.py").write_text(
-        "from roadie.build import *\n\nfrom support import Note\nnote = Note()\n"
-    )
-    state = tmp_path / "target" / "roadie"
-    state.mkdir(parents=True)
-    (state / "keep").write_text("sentinel")
-    with pytest.raises(SystemExit, match="--enforce does not apply to --dry"):
-        cli.run(file=tmp_path, enforce=True, dry_run=True)
-    with pytest.raises(SystemExit, match="--enforce does not apply to --clean"):
-        cli.run(file=tmp_path, enforce=True, clean=True)
-    assert (state / "keep").read_text() == "sentinel"
-
-
-# (spec) Command line
-# (spec) Enforcing declared inputs
-def test_enforce_refuses_a_non_linux_platform(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(cli, "tracing_error", lambda: "--enforce needs Linux")
-    with pytest.raises(SystemExit, match="--enforce needs Linux"):
-        cli.run(file=tmp_path, enforce=True)
     monkeypatch.setattr(
         "roadie.engine.run.tracing_error", lambda: "--enforce needs Linux"
     )
+    monkeypatch.setattr(
+        "roadie.engine.run.acquire_run_lock", lambda root: pytest.fail("unexpected run lock")
+    )
     step = _located(Reader("pass"), "a", tmp_path.resolve())
-    with pytest.raises(RoadieError, match="--enforce needs Linux"):
-        execute([step], root=tmp_path.resolve(), enforce=True)
+    with pytest.raises(RoadieError, match=message):
+        execute([step], root=tmp_path.resolve(), enforce=True, dry=dry)

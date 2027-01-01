@@ -15,7 +15,6 @@ from roadie.engine.report import render_summary
 from roadie.engine.root import find_project_root
 from roadie.engine.run import execute
 from roadie.engine.step import Step
-from roadie.system import tracing_error
 
 app = App(help=__doc__, version_flags=())
 
@@ -109,14 +108,9 @@ def run(
             raise RoadieError("--report does not apply to --dry")
         if report is not None and clean:
             raise RoadieError("--report does not apply to --clean")
-        if enforce and dry_run:
-            raise RoadieError("--enforce does not apply to --dry")
+        # A clean exits here before reaching execute.
         if enforce and clean:
             raise RoadieError("--enforce does not apply to --clean")
-        if enforce:
-            refusal = tracing_error()
-            if refusal is not None:
-                raise RoadieError(refusal)
         if jobs is None:
             jobs = os.process_cpu_count() or 1
         if jobs < 1:

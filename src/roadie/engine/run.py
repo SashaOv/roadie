@@ -588,6 +588,7 @@ def execute(
 ) -> object:
     if jobs < 1:
         raise RoadieError("--jobs must be at least 1")
+    # The CLI loads the build file before these refusals. Both precede the run lock.
     if enforce and dry:
         raise RoadieError("--enforce does not apply to --dry")
     if enforce:

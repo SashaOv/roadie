@@ -2158,7 +2158,7 @@ tracing refusals have one home, the engine.
 - [x] **R19.3: Enforce against the Files listing.** Decision 3 and the spec
   sentence. Test: patch `git ls-files` to exit non-zero; the step fails with
   `cannot read`. A non-git project still enforces.
-- [ ] **R19.4: Keep the enforcement refusals in the engine.** Decisions 4
+- [x] **R19.4: Keep the enforcement refusals in the engine.** Decisions 4
   and 6, with decision 4's two code comments. Tests move to `execute`; the
   CLI tests keep passing.
 
