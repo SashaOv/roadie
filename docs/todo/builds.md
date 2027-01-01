@@ -2,7 +2,7 @@
 
 Builds that change Roadie's [spec](../spec.md), one record per build: executed
 builds, then the one planned build. Unplanned work is in
-[backlog.md](../todo/backlog.md).
+[backlog.md](backlog.md).
 
 ## Facts
 
@@ -2088,6 +2088,81 @@ records both CI runs (decision 10), which discharges the CI clause.
   unchecked. `listed_project_files` repeats the `Files` listing with its
   own `git ls-files`, and on a git failure lists every file instead of
   failing. `src/roadie` grew by 517 lines.
+
+## R19: An enforcement run cannot pass a step it failed to check
+
+Status: planned, approved 2027-01-01
+
+**Improvement.** Today `roadie --enforce` can pass a step it never checked:
+a trace log that cannot be read counts as no reads, and when `git ls-files`
+fails the checker lists every file instead of failing. After this build both
+fail the step, naming the reason. The check also takes its file listing from
+the one `Files` uses, so the two cannot disagree, and the `--dry` and
+tracing refusals have one home, the engine.
+
+**Decisions.**
+
+1. A trace log that cannot be read fails the step with `<step> failed:
+   cannot read trace log <path>: <reason>`. The step records nothing, and
+   the failure follows the Failures rules, like any step failure. The log is
+   still deleted. A program that read nothing leaves a readable, empty log,
+   which is not a failure.
+2. `listed_files` (the `Files` listing) and `walk_files` move from
+   `roadie.build` to `roadie.engine`, because the engine may not import
+   `roadie.build` (`tests/test_layers.py`). `roadie.build` imports them from
+   there; behaviour is unchanged.
+3. Enforcement lists the project's files with `listed_files(project_root())`
+   and deletes `listed_project_files`. A listing failure fails the step with
+   the listing's own `cannot read <path>: <reason>`. A project outside a git
+   work tree is listed by walking it, as before.
+4. `execute` in the engine owns the `--dry` and tracing refusals; `cli.py`
+   drops its copies. The `--clean` refusal stays in `cli.py`, the only place
+   that knows `--clean`, since a clean never enters the engine. Observable
+   change: the two refusals now come after the build file loads, still
+   before the lock is taken and before any step runs. Accepted
+   2026-12-05, on condition that the code says so: a comment at the
+   `--clean` refusal in `cli.py` says why it stays there, and one at the
+   refusals in `execute` says they come after the build file loads.
+5. The spec's Enforcing declared inputs section states decisions 1 and 3
+   (the Command line entry is unchanged).
+6. The backlog item "An unreadable trace log fails the step …" is deleted
+   by R19.4.
+
+**Acceptance check.**
+
+- `uv run roadie checks` passes, and CI passes on `ubuntu-latest` (including
+  `pytest -m tracing_only` and `roadie --enforce checks`) and `macos-latest`.
+  The Linux job is the live clause: a hosted runner traces Roadie's own
+  checks with the new listing and finds no undeclared read.
+- Tests on every platform, each failing before its patch: an unreadable
+  trace log fails the step and the log is still deleted; a failing `git
+  ls-files` fails the step instead of listing every file; the `--dry` and
+  tracing refusals come from `execute`, and `cli.run` with `--enforce`
+  and `--dry` still fails with `--enforce does not apply to --dry`.
+- `grep -rn listed_project_files src tests` prints nothing.
+
+**Author action required at completion.** None beyond the grant below.
+
+- Grant: the executor pushes `main` after R19.4 and pushes `R19: Fix`
+  commits for a failing CI clause, up to three CI runs.
+  AUTHOR:granted
+
+### Patches
+
+- [ ] **R19.1: Fail a step whose trace log cannot be read.** Decision 1,
+  and the spec sentence. Test: patch the read to raise `OSError`; the step
+  fails with the message and the log is gone.
+- [ ] **R19.2: Move the Files listing into the engine.** Decision 2. No
+  behaviour change; the existing `Files`, `CargoPackage`, `NodeEnv` and
+  layering tests pass unchanged.
+- [ ] **R19.3: Enforce against the Files listing.** Decision 3 and the spec
+  sentence. Test: patch `git ls-files` to exit non-zero; the step fails with
+  `cannot read`. A non-git project still enforces.
+- [ ] **R19.4: Keep the enforcement refusals in the engine.** Decisions 4
+  and 6, with decision 4's two code comments. Tests move to `execute`; the
+  CLI tests keep passing.
+
+**Builder log.** `logs/R19.build.log`
 
 ## Backlog
 
