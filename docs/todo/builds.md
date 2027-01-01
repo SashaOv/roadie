@@ -2394,7 +2394,7 @@ helpers, which is Niva's change.
   unchanged; a service that fails to start is down, the run goes on, and the
   next `r` brings it back; two restarts in a row; Ctrl-C during a build;
   `--jobs` 1 and 2; the report.
-- [ ] **R20.8: Restart a service from another process.**
+- [x] **R20.8: Restart a service from another process.**
   Decisions 18 and 19, with the spec's Command line. Tests: each failure; two
   serving runs and `--pid`; `ROADIE_RUN_PID`; the file of a killed run;
   `--clean` while serving.

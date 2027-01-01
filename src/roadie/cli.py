@@ -12,6 +12,7 @@ from roadie.engine.parameters import ParameterValues
 from roadie.engine.report import render_summary
 from roadie.engine.root import find_project_root
 from roadie.engine.run import execute
+from roadie.engine.serving import request_restart
 from roadie.engine.step import Step
 from roadie.system.terminal import without_background_stdin
 
@@ -68,6 +69,14 @@ def run(
         Path | None,
         Parameter(name="--summary", help="Print the last run in this report as Markdown"),
     ] = None,
+    restart: Annotated[
+        str | None,
+        Parameter(name="--restart", help="Ask a serving Roadie run to restart this service"),
+    ] = None,
+    pid: Annotated[
+        int | None,
+        Parameter(name="--pid", help="Select a serving run for --restart"),
+    ] = None,
     enforce: Annotated[
         bool,
         Parameter(name="--enforce", negative=False, help="Build every step and fail on undeclared file reads"),
@@ -79,6 +88,21 @@ def run(
 ) -> None:
     """Run the named results of a build file, by default its default result."""
     try:
+        if restart is not None:
+            if (
+                results or base_dir is not None or locked or env or dry_run or clean
+                or jobs is not None or report is not None or summary is not None or enforce
+                or list_results
+            ):
+                raise RoadieError("--restart takes only --file and --pid")
+            if pid is not None and pid < 1:
+                raise RoadieError("--pid must be a positive process ID")
+            directory = _build_directory(file)
+            selected = request_restart(find_project_root(directory.resolve()), restart, pid)
+            print(f"asked run {selected} to restart {restart}", flush=True)
+            return
+        if pid is not None:
+            raise RoadieError("--pid requires --restart")
         if summary is not None and (
             bool(results)
             or file != Path(".")

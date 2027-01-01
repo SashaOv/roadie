@@ -18,7 +18,10 @@ from roadie.engine.process import (
     note_interrupt,
     request_stop,
     reset_interrupt,
+    wait_for_interrupt,
 )
+from roadie.engine.root import project_root
+from roadie.engine.serving import RestartRequests, serving_requests
 from roadie.engine.step import Step
 from roadie.system.terminal import TerminalInput
 
@@ -126,18 +129,33 @@ class Service(Step[Deployment]):
         name = self._label()
         terminal = None if self.keeps_stdin else TerminalInput.open(sys.stdin)
         hint = "h for help, Ctrl-C to stop" if terminal is not None else "Ctrl-C to stop"
-        print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
         services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
         down: set[int] = set()
-        if not _watched(run, services, down, value):
-            return
+        registration = (
+            serving_requests(project_root(), [step._label() for step in services])
+            if _watched(run, services, down, value) else nullcontext()
+        )
+        with registration as requests:
+            print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
+            if requests is not None:
+                self._serve_loop(run, services, down, value, terminal, requests)
+
+    def _serve_loop(
+        self, run: "Run", services: tuple["Service", ...], down: set[int], value: Deployment,
+        terminal: TerminalInput | None, requests: RestartRequests,
+    ) -> None:
+        request_check = time.monotonic()
         try:
             while not interrupt_requested():
                 watching = _watched(run, services, down, value)
                 if watching and _service_exited(list(watching.values())):
                     return
                 if not watching:
-                    time.sleep(0.1)
+                    wait_for_interrupt(0.1)
+                if time.monotonic() >= request_check:
+                    request_check = time.monotonic() + 1
+                    if self._remote_commands(run, services, down, requests):
+                        return
                 if terminal is not None:
                     try:
                         line = terminal.poll()
@@ -154,6 +172,27 @@ class Service(Step[Deployment]):
                             return
         except KeyboardInterrupt:
             request_stop()
+
+    def _remote_commands(
+        self, run: "Run", services: tuple["Service", ...], down: set[int], requests: RestartRequests,
+    ) -> bool:
+        try:
+            names = requests.take()
+        except (OSError, UnicodeError) as error:
+            raise StepFailed(self._label(), f"cannot read restart requests: {error}") from error
+        for name in names:
+            selected = self._find_service(services, name)
+            if selected and self._restart_services(run, services, selected, down):
+                return True
+        return False
+
+    @staticmethod
+    def _find_service(services: tuple["Service", ...], name: str) -> tuple["Service", ...]:
+        selected = tuple(step for step in services if step._label() == name)
+        if not selected:
+            names = ", ".join(step._label() for step in services)
+            print(f"unknown service: {name} (available: {names})", flush=True)
+        return selected
 
     def _terminal_command(
         self, line: str, services: tuple["Service", ...], run: "Run", down: set[int],
@@ -174,14 +213,12 @@ class Service(Step[Deployment]):
                 print(f"{step._label()} {state}: {getattr(deployment, 'url', '')}", flush=True)
         elif command and command[0] == "r":
             selected = (
-                tuple(step for step in services if step._label() == command[1])
+                self._find_service(services, command[1])
                 if len(command) == 2 else
                 tuple(step for step in services if step is not self) or (self,)
             )
             if selected:
                 return self._restart_services(run, services, selected, down)
-            names = ", ".join(step._label() for step in services)
-            print(f"unknown service: {command[1]} (available: {names})", flush=True)
         else:
             print(f"unknown command: {line} (h for help)", flush=True)
         return False

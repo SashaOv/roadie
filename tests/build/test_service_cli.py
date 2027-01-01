@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from support import force_kill_pid, fork_pty, needs_pty, roadie_executable, write_build
 
+from roadie.engine.lock import acquire_run_lock
 from roadie.engine.process import port_is_busy
 
 pytestmark = needs_pty
@@ -113,8 +114,8 @@ if bundle and Path(bundle[0]).read_text() == "down":
 with socket.socket() as server:
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", int(port)))
-    server.listen()
     Path(f"{name}.pid").write_text(str(os.getpid()))
+    server.listen()
     while True:
         client, _ = server.accept()
         client.close()
@@ -235,6 +236,17 @@ def _wait_for_stack(roadie: _PtyRoadie) -> tuple[int, int]:
     api = re.search(rb"stack\.py api (\d+)", roadie.output)
     assert api is not None
     return int(api[1]), web
+
+
+def _cli(root: Path, *args: str, parent: int | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("ROADIE_RUN_PID", None)
+    if parent is not None:
+        env["ROADIE_RUN_PID"] = str(parent)
+    return subprocess.run(
+        [roadie_executable(), *args], cwd=root, env=env, capture_output=True, text=True,
+        timeout=10, check=False,
+    )
 
 
 # (spec) Requested result
@@ -383,3 +395,106 @@ def test_stack_stops_during_a_rebuild(tmp_path: Path, jobs: int, cause: str) -> 
             roadie.expect(rb"api failed: exited with status -15")
             assert roadie.finish() == 1
     assert not port_is_busy(api_port) and not port_is_busy(web_port)
+
+
+# (spec) Command line
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--restart", "api"), "no Roadie run is serving in this project"),
+        (("--restart", "api", "--pid", "123"), "run 123 is not serving"),
+        (("--restart", "api", "--pid", "0"), "--pid must be a positive process ID"),
+        (("--pid", "123"), "--pid requires --restart"),
+        (("--restart", "api", "--clean"), "--restart takes only --file and --pid"),
+    ],
+)
+def test_remote_restart_refusals(tmp_path: Path, args: tuple[str, ...], message: str) -> None:
+    result = _cli(tmp_path, *args)
+    assert result.returncode == 1
+    assert message in result.stderr
+
+
+# (spec) Command line
+def test_other_process_restarts_without_a_build_file_or_run_lock(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        api_port, _ = _wait_for_stack(roadie)
+        api, web = _stack_pids(tmp_path)
+        registry = tmp_path / "target/roadie/serving" / f"{roadie.pid}.json"
+        assert json.loads(registry.read_text())["services"] == ["api", "web"]
+        missing = _cli(tmp_path, "--restart", "missing")
+        assert missing.returncode == 1
+        assert "has no service 'missing'; available: api, web" in missing.stderr
+        cleaned = _cli(tmp_path, "--clean")
+        assert cleaned.returncode == 0, cleaned.stderr
+        assert registry.is_file()
+        assert not (tmp_path / "target/roadie/build.record.json").exists()
+
+        write_build(tmp_path, "raise AssertionError('the other process loaded the build file')\n")
+        held = acquire_run_lock(tmp_path)
+        try:
+            result = _cli(tmp_path, "--restart", "api")
+            assert result.returncode == 0, result.stderr
+            assert result.stdout == f"asked run {roadie.pid} to restart api\n"
+            roadie.expect(rb"waiting for another roadie run")
+            assert _stack_pids(tmp_path) == (api, web)
+        finally:
+            held.release()
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        assert _stack_pids(tmp_path)[0] != api
+        assert _stack_pids(tmp_path)[1] == web
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+        assert not registry.exists()
+
+
+# (spec) Command line
+def test_remote_restart_selects_one_of_two_serving_runs(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    with (
+        _pty_roadie(tmp_path, "--jobs", "1") as first,
+        _pty_roadie(tmp_path, "--jobs", "1") as second,
+    ):
+        first_port, _ = _wait_for_stack(first)
+        second_port, _ = _wait_for_stack(second)
+        assert first_port != second_port
+        ambiguous = _cli(tmp_path, "--restart", "api", parent=999_999_999)
+        assert ambiguous.returncode == 1
+        assert "--pid" in ambiguous.stderr
+        assert str(first.pid) in ambiguous.stderr and str(second.pid) in ambiguous.stderr
+
+        explicit = _cli(tmp_path, "--restart", "api", "--pid", str(first.pid), parent=second.pid)
+        assert explicit.returncode == 0, explicit.stderr
+        assert f"asked run {first.pid}" in explicit.stdout
+        first.expect(rb"api is up: http://127.0.0.1:" + str(first_port).encode())
+
+        inherited = _cli(tmp_path, "--restart", "api", parent=second.pid)
+        assert inherited.returncode == 0, inherited.stderr
+        assert f"asked run {second.pid}" in inherited.stdout
+        second.expect(rb"api is up: http://127.0.0.1:" + str(second_port).encode())
+        for roadie in (first, second):
+            roadie.send(b"q\n")
+            assert roadie.finish() == 0
+
+
+# (spec) Command line
+def test_remote_restart_removes_registration_of_a_killed_run(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        _wait_for_stack(roadie)
+        api, web = _stack_pids(tmp_path)
+        registry = tmp_path / "target/roadie/serving" / f"{roadie.pid}.json"
+        try:
+            force_kill_pid(roadie.pid)
+            assert roadie.finish() < 0
+            assert registry.is_file()
+            result = _cli(tmp_path, "--restart", "api")
+            assert result.returncode == 1
+            assert "no Roadie run is serving in this project" in result.stderr
+            assert not registry.exists()
+        finally:
+            for pid in (api, web):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass

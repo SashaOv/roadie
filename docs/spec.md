@@ -71,6 +71,7 @@ started, the run fails with `cannot run git to find the project root:
 
 ```
 roadie [--list | -l] [--dry-run | --dry] [--locked] [--clean] [--enforce] [--jobs N] [--report PATH] [--summary PATH] [--base-dir DIR] [--env FILE]... [-f PATH] [name=value]... [result [name=value]...]...
+roadie [--pid N] [-f PATH] --restart NAME
 ```
 
 `-f PATH`, `--file PATH` names the root build file. A file is that build
@@ -130,10 +131,17 @@ can each be requested only once per run; request one of them`.
   from `--help`.
 - `--locked`: fail instead of changing a generated file that git tracks.
 - `--clean`: take the lock, delete everything under `<root>/target/roadie/`
-  except `run.lock`, and exit without building. It exits before a dry run.
+  except `run.lock` and `serving/`, and exit without building. It exits before a dry run.
   When another run holds the lock, it waits as in
   [One run at a time](#one-run-at-a-time), and nothing is deleted until this
   run holds the lock.
+- `--restart NAME`: ask a serving run in the project to restart `NAME`.
+  Print `asked run <pid> to restart <name>` and exit without loading the build
+  file or taking the run lock. The serving run prints the outcome. With
+  `--pid N`, select that run. Otherwise prefer the run named by
+  `ROADIE_RUN_PID` if it is serving. If there is no serving run, the command
+  fails. With several candidates, it fails and lists their PIDs. An unknown
+  service fails and lists the selected run's service names.
 - `--list`, `-l`: print the name of each result of the build file, one per
   line, and exit without building. The default result, the one a run with no
   result named builds, is followed by `  # default`. Combined with a result,
@@ -519,7 +527,7 @@ A run sets `ROADIE_RUN_PID` to its PID in the environment of the programs
 its steps run. A run that finds the lock held by that PID fails at once
 with `<lock> is held by the roadie run that started this one (pid <n>)`
 instead of waiting.
-`--clean` deletes everything under `target/roadie/` except `run.lock`. The
+`--clean` deletes everything under `target/roadie/` except `run.lock` and `serving/`. The
 lock is released before a requested result is served, so a running dev server
 does not block builds.
 
@@ -551,6 +559,11 @@ continues running. Otherwise Roadie stops each selected service and calls
 original environment, port and readiness check. A service whose launch
 fails stays down and can be restarted again. Rebuilds emit step events in
 the serving run's report.
+
+A serving run holds an operating-system lock on
+`target/roadie/serving/<pid>.json`, which lists its services. It checks for
+request files beside it once a second. An unlocked registration belongs to
+a finished run and is removed with its requests.
 
 ### Run report
 

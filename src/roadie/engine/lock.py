@@ -15,6 +15,7 @@ from roadie.system import lock as lock_file
 from roadie.system import unlock as unlock_file
 
 RUN_PID_VARIABLE = "ROADIE_RUN_PID"
+SERVING_DIRECTORY = "serving"
 
 
 class _LockFile(BaseModel):
@@ -47,7 +48,7 @@ def clean_project(root: Path) -> None:
     try:
         state = root / "target" / "roadie"
         for child in list(state.iterdir()):
-            if child.name == "run.lock":
+            if child.name in {"run.lock", SERVING_DIRECTORY}:
                 continue
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
@@ -88,7 +89,7 @@ def acquire_run_lock(
 
 def _refuse_parent(path: Path) -> None:
     holder = _read(path)
-    parent = _parent_run_pid()
+    parent = parent_run_pid()
     if holder is None or parent is None or holder.pid != parent:
         return
     raise RoadieError(
@@ -96,7 +97,7 @@ def _refuse_parent(path: Path) -> None:
     )
 
 
-def _parent_run_pid() -> int | None:
+def parent_run_pid() -> int | None:
     raw = os.environ.get(RUN_PID_VARIABLE)
     if raw is None:
         return None

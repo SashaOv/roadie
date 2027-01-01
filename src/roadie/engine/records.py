@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from roadie.engine.inputs import run_state
+from roadie.engine.lock import SERVING_DIRECTORY
 
 RECORD_VERSION = 2
 
@@ -86,7 +87,7 @@ def sweep_stale_state(root: Path) -> None:
     )
     for record in records:
         directory = record.parent
-        if directory.is_dir():
+        if directory != state / SERVING_DIRECTORY and directory.is_dir():
             _sweep_directory(root, state, directory)
     _write_stamp(stamp)
 
