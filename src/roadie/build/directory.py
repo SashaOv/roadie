@@ -4,8 +4,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from roadie.build.generated import same_as_git_stores, tracked, tracked_files
-from roadie.build.path import content_digest, link_target, walk_files
+from roadie.build.path import content_digest, link_target
 from roadie.engine.errors import RoadieError
+from roadie.engine.files import walk_files
 from roadie.engine.inputs import digest
 from roadie.engine.root import from_stored, to_stored
 from roadie.engine.step import Attribute, Step

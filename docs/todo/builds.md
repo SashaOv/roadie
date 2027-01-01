@@ -2152,7 +2152,7 @@ tracing refusals have one home, the engine.
 - [x] **R19.1: Fail a step whose trace log cannot be read.** Decision 1,
   and the spec sentence. Test: patch the read to raise `OSError`; the step
   fails with the message and the log is gone.
-- [ ] **R19.2: Move the Files listing into the engine.** Decision 2. No
+- [x] **R19.2: Move the Files listing into the engine.** Decision 2. No
   behaviour change; the existing `Files`, `CargoPackage`, `NodeEnv` and
   layering tests pass unchanged.
 - [ ] **R19.3: Enforce against the Files listing.** Decision 3 and the spec

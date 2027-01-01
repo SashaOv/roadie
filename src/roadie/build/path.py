@@ -1,4 +1,4 @@
-"""Steps whose value is the path of a file they build, and a directory walk."""
+"""Steps whose value is the path of a file they build."""
 
 import hashlib
 import os
@@ -53,36 +53,3 @@ def content_digest(path: Path) -> str:
         return sha256(path)
     except OSError as error:
         raise RoadieError(f"cannot read {path}: {error}") from error
-
-
-def walk_files(directory: Path) -> list[Path]:
-    """Every file and symbolic link under `directory`.
-
-    Symbolic links are not followed, so a link to a directory is not
-    descended. A directory reached twice counts once, and empty directories
-    do not count. An unreadable directory fails with `cannot read <path>:
-    <reason>`.
-    """
-    files: list[Path] = []
-    seen: set[Path] = set()
-
-    def walk(current: Path) -> None:
-        try:
-            resolved = current.resolve()
-        except OSError as error:
-            raise RoadieError(f"cannot read {current}: {error}") from error
-        if resolved in seen:
-            return
-        seen.add(resolved)
-        try:
-            children = list(current.iterdir())
-        except OSError as error:
-            raise RoadieError(f"cannot read {current}: {error}") from error
-        for child in children:
-            if child.is_symlink() or not child.is_dir():
-                files.append(child)
-            else:
-                walk(child)
-
-    walk(directory)
-    return files

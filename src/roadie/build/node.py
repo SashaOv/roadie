@@ -8,8 +8,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from roadie.build.files import listed_files
 from roadie.engine.errors import RoadieError
+from roadie.engine.files import listed_files
 from roadie.engine.inputs import Input, digest, run_state
 from roadie.system import CannotRun, ProgramFailed, run_query
 

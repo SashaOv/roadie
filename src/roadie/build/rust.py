@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from roadie.build.binary import Binary
-from roadie.build.files import Files, listed_files
+from roadie.build.files import Files
 from roadie.engine.errors import RoadieError
+from roadie.engine.files import listed_files
 from roadie.engine.inputs import Input, digest, run_state
 from roadie.engine.step import Attribute
 from roadie.system import CannotRun, ProgramFailed, executable_suffix, run_query
