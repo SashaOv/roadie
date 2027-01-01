@@ -188,6 +188,32 @@ def _pty_roadie(root: Path, *options: str, background: bool = False) -> Iterator
     if pid == 0:
         os.chdir(root)
         os.execv(args[0], args)
+    with _roadie_process(pid, master) as roadie:
+        yield roadie
+
+
+@contextmanager
+def _headless_roadie(root: Path, *options: str) -> Iterator[_PtyRoadie]:
+    args = [str(roadie_executable()), "-f", str(root), *options]
+    reader, writer = os.pipe()
+    try:
+        with open(os.devnull, "rb") as stdin:
+            pid = os.posix_spawn(args[0], args, os.environ, file_actions=[
+                (os.POSIX_SPAWN_DUP2, stdin.fileno(), 0),
+                (os.POSIX_SPAWN_DUP2, writer, 1),
+                (os.POSIX_SPAWN_DUP2, writer, 2),
+            ])
+    except BaseException:
+        os.close(reader)
+        raise
+    finally:
+        os.close(writer)
+    with _roadie_process(pid, reader) as roadie:
+        yield roadie
+
+
+@contextmanager
+def _roadie_process(pid: int, master: int) -> Iterator[_PtyRoadie]:
     roadie = _PtyRoadie(pid, master)
     try:
         yield roadie
@@ -726,6 +752,60 @@ def test_interrupt_stops_stack_and_preparation(tmp_path: Path, stop: str) -> Non
         with pytest.raises(ProcessLookupError):
             os.kill(int(program.group(1)), 0)
     assert all(not port_is_busy(port) for port in ports)
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("action", ["r", "q", "keyboard", "sigterm"])
+def test_failed_replacement_waits_for_a_terminal_command(tmp_path: Path, action: str) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        ports = _wait_for_stack(roadie)
+        build.write_text(build.read_text() + "\n# edited\n")
+        (tmp_path / "mode.txt").write_text("down")
+        roadie.send(b"r\n")
+        roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
+        roadie.expect(rb"stack is down \(r to try again, q to stop\)")
+        assert all(not port_is_busy(port) for port in ports)
+        match action:
+            case "r":
+                (tmp_path / "mode.txt").write_text("good again")
+                roadie.send(b"r\n")
+                new_ports = _wait_for_stack(roadie)
+                assert all(port_is_busy(port) for port in new_ports)
+                roadie.send(b"q\n")
+            case "q":
+                roadie.send(b"q\n")
+            case "keyboard":
+                roadie.send(b"\x03")
+            case "sigterm":
+                os.kill(roadie.pid, signal.SIGTERM)
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+def test_failed_replacement_without_a_terminal_exits(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    with _headless_roadie(tmp_path, "--jobs", "1") as roadie:
+        ports = _wait_for_stack(roadie)
+        build.write_text(build.read_text() + "\n# edited\n")
+        (tmp_path / "mode.txt").write_text("down")
+        remote = _cli(tmp_path, "--restart", "api")
+        assert remote.returncode == 0, remote.stderr
+        roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
+        assert roadie.finish() == 1
+    assert all(not port_is_busy(port) for port in ports)
+
+
+# (spec) Requested result
+def test_failed_first_start_exits_even_with_a_terminal(tmp_path: Path) -> None:
+    _write_stack(tmp_path)
+    (tmp_path / "mode.txt").write_text("down")
+    with _pty_roadie(tmp_path, "--jobs", "1") as roadie:
+        roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
+        assert roadie.finish() == 1
+        assert b"stack is down" not in roadie.output
 
 
 # (spec) Requested result

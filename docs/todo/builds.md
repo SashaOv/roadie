@@ -2592,7 +2592,7 @@ events; Windows; and Niva's move, which is Niva's change.
   error and a failed step leave every PID unchanged; prepared steps are
   reused; a step that depends on a service builds after the swap; `--restart`;
   Ctrl-C and SIGTERM while preparing; the report; no process is left behind.
-- [ ] **R20.13: Wait for another try when the new stack does not start**.
+- [x] **R20.13: Wait for another try when the new stack does not start**.
   Decision 26's wait for `r`, with the spec. Tests: a service that fails to
   start, then a fix and `r`; `q`, Ctrl-C and SIGTERM while waiting; no
   terminal exits 1; a failed first start exits.

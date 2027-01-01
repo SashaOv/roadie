@@ -2,8 +2,10 @@
 
 import os
 import sys
+import traceback
 from collections.abc import Sequence
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -29,6 +31,7 @@ with without_background_stdin():
     from cyclopts import App, Parameter
 
 app = App(help=__doc__, version_flags=())
+_invocation: ContextVar[StackReload | None] = ContextVar("roadie_invocation", default=None)
 
 
 # (spec) Command line
@@ -157,11 +160,11 @@ def run(
             return
         run_wide, ordered = _assignments(results)
         names = tuple(name for name, _own in ordered)
-        invocation = StackReload.capture()
+        invocation = _invocation.get() or StackReload.capture()
         try:
             graph = load(directory, base_dir=base_dir)
         except (Exception, SystemExit):
-            if prepare and report is not None:
+            if (prepare or invocation.replacing) and report is not None:
                 _report_load_failure(report, directory, names, jobs)
             raise
         if list_results:
@@ -259,5 +262,21 @@ def _targets(graph: Graph, results: tuple[str, ...]) -> list[Step[Any]]:
 def main() -> None:
     replacing = os.environ.pop(REPLACEMENT_VARIABLE, None) is not None
     use_fresh_imports = replacing or PREPARE_OPTION in sys.argv[1:]
-    with fresh_imports() if use_fresh_imports else nullcontext():
-        app()
+    invocation = StackReload.capture(replacing=replacing)
+    token = _invocation.set(invocation)
+    try:
+        with fresh_imports() if use_fresh_imports else nullcontext():
+            app()
+    except (Exception, SystemExit) as error:
+        if not (invocation.ready or (replacing and not invocation.started)):
+            raise
+        if isinstance(error, SystemExit):
+            if not error.code:
+                raise
+            if isinstance(error.code, str):
+                print(error.code, file=sys.stderr, flush=True)
+        else:
+            traceback.print_exception(error)
+        invocation.wait_for_retry()
+    finally:
+        _invocation.reset(token)

@@ -139,6 +139,8 @@ class Service(Step[Deployment]):
             )
             with registration as requests:
                 print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
+                if run._stack_reload is not None:
+                    run._stack_reload.started = True
                 if requests is not None:
                     self._serve_loop(run, services, down, value, terminal, requests)
         except KeyboardInterrupt:

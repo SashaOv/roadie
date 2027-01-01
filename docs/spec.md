@@ -567,6 +567,10 @@ the PID, terminal and process group. Services use their preferred ports when
 they are free. With `--enforce`, the replacement builds every step again.
 Ctrl-C and SIGTERM stop both the preparation and the old stack. With
 `--report`, the preparation and replacement each record their own run.
+If the replacement fails before the stack is up, Roadie prints the failure
+and, with a terminal, `stack is down (r to try again, q to stop)`. Each `r`
+tries a fresh process. `q`, Ctrl-C and SIGTERM end the wait. Without a
+terminal the replacement exits 1. A failed first start exits immediately.
 
 A service that keeps the default `restart` and whose deployment holds no
 command from `_start_cmd` prints `<name> not restarted: its deployment has no

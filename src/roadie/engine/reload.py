@@ -11,8 +11,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from roadie.engine.errors import RoadieError
-from roadie.engine.process import track_process, untrack_process, wait_interruptibly
+from roadie.engine.process import (
+    interrupt_on_terminate,
+    track_process,
+    untrack_process,
+    wait_for_interrupt,
+    wait_interruptibly,
+)
 from roadie.system import process_group_session, spawn_in_own_group, stop_process_tree
+from roadie.system.terminal import TerminalInput
 
 PREPARE_OPTION = "--_roadie-prepare"
 REPLACEMENT_VARIABLE = "_ROADIE_STACK_REPLACEMENT"
@@ -24,12 +31,14 @@ class StackReload:
     first_option: int
     cwd: Path
     environment: dict[str, str]
+    replacing: bool = False
     ready: bool = False
+    started: bool = False
 
     @classmethod
-    def capture(cls) -> "StackReload":
+    def capture(cls, *, replacing: bool = False) -> "StackReload":
         argv = (sys.executable, *sys.orig_argv[1:])
-        return cls(argv, len(argv) - len(sys.argv) + 1, Path.cwd(), dict(os.environ))
+        return cls(argv, len(argv) - len(sys.argv) + 1, Path.cwd(), dict(os.environ), replacing)
 
     def prepare(self) -> None:
         arguments = (*self.argv[:self.first_option], PREPARE_OPTION, *self.argv[self.first_option:])
@@ -62,6 +71,30 @@ class StackReload:
             raise RoadieError(f"cannot start a fresh Roadie process: {error.strerror or error}") from error
         finally:
             os.environ.pop(REPLACEMENT_VARIABLE, None)
+
+    def wait_for_retry(self) -> None:
+        terminal = TerminalInput.open(sys.stdin)
+        if terminal is None:
+            raise SystemExit(1)
+        try:
+            with interrupt_on_terminate():
+                print("stack is down (r to try again, q to stop)", flush=True)
+                while True:
+                    line = terminal.poll()
+                    if line is not None:
+                        match line.strip():
+                            case "r":
+                                try:
+                                    self.replace()
+                                except RoadieError as error:
+                                    print(error, file=sys.stderr, flush=True)
+                            case "q":
+                                return
+                    wait_for_interrupt(0.1)
+        except KeyboardInterrupt:
+            return
+        except OSError as error:
+            raise SystemExit(str(error)) from error
 
 
 @contextmanager
