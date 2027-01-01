@@ -2596,7 +2596,7 @@ events; Windows; and Niva's move, which is Niva's change.
   Decision 26's wait for `r`, with the spec. Tests: a service that fails to
   start, then a fix and `r`; `q`, Ctrl-C and SIGTERM while waiting; no
   terminal exits 1; a failed first start exits.
-- [ ] **R20.14: Notice changes to a service's files**.
+- [x] **R20.14: Notice changes to a service's files**.
   Decisions 29 to 31, in the engine, not yet called by a run. Tests: an edit, a
   new file, a deleted file, a new directory, a file replaced by renaming, an
   ignored file, several quick saves, and no listing while nothing changes.
