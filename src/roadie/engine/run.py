@@ -848,7 +848,7 @@ def _blockers(steps: Sequence[Step[Any]], requested: set[int]) -> dict[int, set[
 # (spec) Deferred steps
 def _inherits_stdin(step: Step[Any], requested: frozenset[int]) -> bool:
     """See docs/spec.md, "Step hooks"."""
-    return not step.serves or id(step) in requested
+    return not step.serves or (id(step) in requested and bool(getattr(step, "keeps_stdin", False)))
 
 
 # (spec) Environment files

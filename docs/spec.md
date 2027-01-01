@@ -537,6 +537,11 @@ a process. When one exits, Roadie tears down the others. Status 0 prints
 `<name> exited` and succeeds. Any other status fails with `<name> failed:
 exited with status <n>`. The watch begins after the build has finished.
 
+When Roadie owns the foreground terminal, it reads one command per line.
+`s` shows whether each service is up or down and its URL, `q` stops the run
+as Ctrl-C does, and `h` lists the commands. Other lines print `unknown
+command: <line> (h for help)`. End of input stops reading commands.
+
 ### Run report
 
 `--report PATH` opens `PATH` for appending and writes one JSON object per
@@ -777,9 +782,11 @@ A step class sets these class attributes:
   is its own fingerprint.
 - `deferred = True`: the kind is deferred.
 - `serves = True`: the kind serves its requested result. The run releases
-  its lock and prints its total before `serve` is called on it. A step of
-  the kind that is not a requested result runs its commands with standard
-  input from the null device, and an interrupt names it while it is live.
+  its lock and prints its total before `serve` is called on it. Its commands
+  read standard input from the null device, and an interrupt names it while
+  it is live.
+- `keeps_stdin = True`: a requested service inherits standard input, and
+  Roadie leaves the input to the service.
 
 ### Input fingerprints
 

@@ -1,6 +1,7 @@
 """Helpers shared by Roadie's tests."""
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,16 @@ def open_pty() -> tuple[int, int]:
     import pty
 
     return pty.openpty()
+
+
+def fork_pty() -> tuple[int, int]:
+    import pty
+
+    return pty.fork()
+
+
+def force_kill_pid(pid: int) -> None:
+    os.kill(pid, signal.SIGKILL)
 
 
 

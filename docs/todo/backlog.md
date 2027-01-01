@@ -76,8 +76,8 @@ Guidance taken out of the spec because it follows from the rules.
   an empty one.
 - A rebuilt `File` whose content is unchanged leaves its consumers reusable.
 - A Python upgrade reruns every step: the code hash covers `abc` and `typing`.
-- A requested service keeps the terminal's standard input, so a dev server
-  can read keystrokes.
+- Set `keeps_stdin = True` on a service that needs to read keystrokes when
+  requested.
 - A failed `Tests` step records nothing, so failures are never replayed.
 - A step that is not reusable, such as a service, builds on every run, and
   its consumers can still be reused.

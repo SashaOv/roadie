@@ -5,8 +5,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Any
 
-from cyclopts import App, Parameter
-
 from roadie.engine.errors import RoadieError
 from roadie.engine.graph import Graph, load
 from roadie.engine.lock import clean_project
@@ -15,6 +13,10 @@ from roadie.engine.report import render_summary
 from roadie.engine.root import find_project_root
 from roadie.engine.run import execute
 from roadie.engine.step import Step
+from roadie.system.terminal import without_background_stdin
+
+with without_background_stdin():
+    from cyclopts import App, Parameter
 
 app = App(help=__doc__, version_flags=())
 

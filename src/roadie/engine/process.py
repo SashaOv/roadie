@@ -147,7 +147,8 @@ class Command:
         Its environment is the process environment, which holds the run's
         environment-file values for the run's lifetime, then `environment`,
         then `ROADIE_RUN_PID` set to this process's PID. It inherits standard
-        input. Standard error is shown as it arrives, each line prefixed with
+        input outside services that use the null device. Standard error is
+        shown as it arrives, each line prefixed with
         `[<label>] ` when the run uses more than one job. Standard output is
         shown the same way, unless `capture_output` is set: then it is returned,
         unprefixed, and not printed. `show_output` prints that captured output
@@ -180,6 +181,7 @@ class Command:
                 argv,
                 cwd=self.cwd,
                 env=env,
+                stdin=None if _inherit_stdin.get() else subprocess.DEVNULL,
                 stdout=subprocess.PIPE if capture_output or prefix else None,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -249,8 +251,8 @@ class Command:
     ) -> RunningProcess:
         """Print `+ <command>`, start a server, and return it once it is ready.
 
-        The command runs in `cwd` with the environment of `run`, inherits
-        standard input, and starts in a new session (POSIX) so its whole process
+        The command runs in `cwd` with the environment and standard input of
+        `run`, and starts in a new session (POSIX) so its whole process
         tree can be signalled. When the run uses more than one job, each line
         the server prints is shown as it arrives, prefixed with `[<label>] `.
         The result holds the process and the URL `http://127.0.0.1:<port>`; it

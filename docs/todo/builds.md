@@ -2383,7 +2383,7 @@ helpers, which is Niva's change.
   a later run reuses the new record; services are left running; the lock is
   held during the rebuild and free after it, also when a step fails; a
   `RustBinary` is rebuilt while its program runs.
-- [ ] **R20.6: Give the terminal to Roadie while it serves.**
+- [x] **R20.6: Give the terminal to Roadie while it serves.**
   Decisions 15 to 17 with `s`, `q` and `h`, the spec, and the backlog's User
   manual line on standard input. Tests in a pseudo-terminal: each command, an
   unknown one, end of input, `keeps_stdin`, no terminal, and a run in the

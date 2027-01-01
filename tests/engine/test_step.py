@@ -43,6 +43,8 @@ from roadie.engine.process import available_port
 
 
 class Reader(Service):
+    keeps_stdin = True
+
     def build(self, run):
         port = available_port()
         return self._start_cmd(
@@ -277,7 +279,7 @@ def test_an_unrequested_service_reads_the_null_device(
 def test_requested_service_reads_the_terminal_input(
     typed: bytes, status: int, tmp_path: Path
 ) -> None:
-    # A dev server's keyboard shortcuts (Vite's b and q) need its stdin.
+    # A service can opt in to receiving standard input when requested.
     write_build(tmp_path, _STDIN_SERVER)
     finished = subprocess.run(
         (sys.executable, "-c", "from roadie.cli import main; main()", "-f", str(tmp_path)),
