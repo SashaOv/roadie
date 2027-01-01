@@ -18,8 +18,8 @@ bullet, except the input-enforcement design, which is moved whole.
   sleeps match the watchers' 10-second limit.
 - `test_a_server_that_prints_five_megabytes_keeps_under_one` fails in the
   full suite on `bbox` (`assert 2180174 < 1000000`, two runs of two) and
-  passes alone; the cause is unconfirmed (`docs/todo/builds.md` Facts,
-  2026-11-22).
+  passes alone, and fails now and then on a 32-CPU machine; the cause is
+  unconfirmed (`docs/todo/builds.md` Facts, 2026-11-22 and 2027-01-01).
 - A build file names modules; every manifest with its own version in a
   module's tree, down to any nested module, follows the module's version or
   has none; vendored manifests can be left out.
@@ -34,11 +34,16 @@ bullet, except the input-enforcement design, which is moved whole.
   holds the URL of the port that worked. Tests take the preferred port first,
   free that port of an earlier listener, and reach the cap (Niva's Jammer
   `dev` stack).
-- A running service can ask to be restarted. It exits with a declared
-  restart code; Roadie rebuilds the service's changed inputs, such as its
-  binary, and starts it again with the same settings. Any other exit while
-  the service is up ends the run with that status, instead of leaving the
-  services that depend on it running (Niva's Jammer `dev` stack).
+- A dev stack restarts a service when one of its declared inputs is saved: it
+  builds first, so a failed build leaves the service up, and quick saves cause
+  one rebuild. A setting on the service in the build file turns this on. It
+  needs R20's restart.
+- In a stack that restarts on save, a service that crashes leaves the stack up.
+  Roadie says it is down and starts it again after the next relevant save.
+- Niva, when it upgrades Roadie past R20: take the backend as a service of
+  `dev`, and drop the port swap in `WebDevServer` and the Vite plugin
+  `jammer/web/dev-backend.ts` with its `b` and `q` keys, which no longer get
+  the terminal.
 - Niva, when it upgrades Roadie past CQ3: import the process helpers and
   `cargo_executable` from `roadie.build`, and run `gh` through `Command`
   instead of passing a step to `_gh_json`. Its `ContractFuzz` calls

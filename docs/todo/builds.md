@@ -190,6 +190,46 @@ builds, then the one planned build. Unplanned work is in
   skipped. The failure, twice in two runs, is
   `test_a_server_that_prints_five_megabytes_keeps_under_one` (`assert
   2180174 < 1000000`). Run alone it passes three of three.
+- 2027-01-01: that test also fails now and then on the author's 32-CPU Linux
+  machine: once in R19's first `uv run roadie checks` (`assert 2203304 <
+  1000000`, 32 workers), then not in a run with 4 workers, two full suites
+  with 32 workers, or 24 copies at once. Its peak in those passes was 0.19 to
+  0.5 MB. Neither CPU load nor 900 extra processes reproduces it; the cause is
+  unconfirmed.
+- 2027-01-01: on that machine `/tmp/.git` is an empty directory of another
+  user, and three directory tests fail under it. The suite needs
+  `TMPDIR=/var/tmp` there.
+- 2027-01-01: a server that loses its port to another listener exits by
+  itself (Python: status 1, `Address already in use`), but a connection to the
+  port succeeds, so `wait_for_port` reports the loser ready. A port that is
+  bound but not listening refuses connections, so `port_is_busy` calls it free
+  while a bind to it fails (Linux, observed with two sockets).
+- 2027-01-01: Niva (`1f1fbdbe`) has two services. `JammerDevServer` fails
+  when its given port is busy. `WebDevServer` checks its backend port, swaps
+  in a free one, and passes it to Vite in `PORT` and `VITE_BACKEND_URL`, and
+  needs its own web port (`--strictPort`). Neither declares an exit code for a
+  busy port (`jammer/ops/jammer_build/steps.py`).
+- 2027-01-01: in Niva, Vite starts the Jammer backend itself: a plugin runs
+  `cargo run --locked -p jammer_server -- serve`, and its `b` key rebuilds and
+  restarts it. A backend that exits otherwise only logs an error, and Vite
+  stays up (`jammer/web/dev-backend.ts`).
+- 2027-01-01: a server that exits with a connection open can bind its port
+  again at once only if it sets `SO_REUSEADDR`; otherwise the bind fails with
+  `Address already in use`, while `port_is_busy` calls the port free (Linux,
+  observed with Python servers).
+- 2027-01-01: Vite 7.3.8, started in its own session from a scratch project,
+  was up and answered 200 after 12 seconds with standard input from the null
+  device, an open silent pipe, a closed pipe and a terminal. Its keyboard
+  shortcuts are on only when standard input is a terminal (`config.js`,
+  `bindCLIShortcuts`). Niva's own Vite configuration was not run.
+- 2027-01-01: on Linux, writing over the file of a running program fails with
+  `Text file busy`, and renaming a new file over it works and leaves the
+  program running. `RustBinary` writes over its artifact
+  (`shutil.copyfile`, `build/rust.py`).
+- 2027-01-01: a rebuilt binary keeps its path, `Run.artifact` of the step
+  (`build/rust.py`), so a restarted command finds the new one. Input state is
+  kept for the whole run (`engine/inputs.py`, `run_scope`), so a rebuild
+  within a run needs a fresh scope to see an edited file.
 
 --- Implemented / Next ---
 
@@ -2091,7 +2131,7 @@ records both CI runs (decision 10), which discharges the CI clause.
 
 ## R19: An enforcement run cannot pass a step it failed to check
 
-Status: planned, approved 2027-01-01
+Status: implemented 2027-01-01 (commits R19.*)
 
 **Improvement.** Today `roadie --enforce` can pass a step it never checked:
 a trace log that cannot be read counts as no reads, and when `git ls-files`
@@ -2165,6 +2205,210 @@ tracing refusals have one home, the engine.
 **Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R19.build.log`
 
 **Evidence.** `~/.local/state/onespec/roadie-f230d5b2/R19.evidence.log`
+
+**Review (2027-01-01).** Executed by codex; reviewed at `9e65447d`, tree
+`078c1287`.
+
+- The four commits carry their planned names and stay in scope. R19.1 also
+  reports a log that cannot be deleted, and R19.3 also fails when git cannot
+  start; both follow from the improvement.
+- Acceptance passes. CI run 53171961754 passed on `ubuntu-latest` (12
+  `tracing_only` passed, then `roadie --enforce checks`, 602 passed) and
+  `macos-latest` (602 passed): the live clause. `grep -rn
+  listed_project_files src tests` prints nothing. One of the three granted CI
+  runs was used.
+- The first local `uv run roadie checks` failed on the five-megabyte server
+  test. The accepted local run (612 passed, 4 skipped) used 4 workers. The
+  review then ran the full suite twice with 32 workers, both 612 passed
+  (Facts, 2027-01-01). The executor pushed before the passing local run.
+- Remaining, by design of `Files`: when `git rev-parse` itself fails, the
+  listing walks the directory. Enforcement can then name ignored files, but
+  cannot pass an undeclared read.
+
+## R20: A running dev stack restarts its services on command
+
+Status: planned, approved 2027-01-01
+
+**Improvement.** `roadie dev` becomes a stack the user can drive. In its
+terminal, `r` rebuilds what changed and restarts the services behind `dev`, at
+the same URLs; a build that fails leaves the running services up. `roadie
+--restart api` does the same from elsewhere. A service whose port is taken
+starts on another, and a service that dies ends the run by name instead of
+leaving the others running. Today a rebuild means stopping everything, and
+only the requested service is watched.
+
+**Decisions.** Names are proposed. The author chose the direction on
+2027-01-01: Roadie takes the terminal from the served program, builds before it
+stops anything, and has no restart exit code.
+
+Ports:
+
+1. `Step._start_on_port(command, *, preferred=None, attempts=3,
+   busy_status=None, timeout=120, health_path=None)` returns a
+   `RunningProcess`. `command(port)` returns the program's words and its
+   environment, so both can name the port. `_start_cmd` is unchanged, and
+   `HttpService` supplies its `health_path` as it does there.
+2. The first attempt uses `preferred` unless `port_is_busy` says it is taken.
+   Every other attempt uses a new `available_port()`, never one already
+   tried. A busy preferred port costs no attempt.
+3. An attempt lost its port when the process exits before it is ready and
+   either its status is `busy_status`, or `busy_status` is not given and the
+   port is now busy. Roadie then prints `port <port> is in use; trying
+   <next>` and tries again. The same line reports a busy preferred port.
+4. Any other failure (another status, a timeout, a program that cannot
+   start) fails at once, as in `_start_cmd`. After the last attempt the step
+   fails with `<name> failed: no free port in <n> attempts: <last failure>`.
+5. `RunningProcess.url` holds the port that worked.
+6. Before a server counts as ready, its process must still be running. This
+   also applies to `_start_cmd`: a server that has exited is never reported
+   ready because another program answers on its port.
+7. Known limit, stated in the docstring: a program that takes the port after
+   the check and answers before the service has exited is still taken for the
+   service. Telling them apart needs the listener's owner, which Roadie does
+   not look up.
+
+Watching:
+
+8. While a requested service is served, Roadie watches the process of every
+   live service. When one exits that Roadie did not stop, the run ends and
+   tears the others down. Status 0 prints `<name> exited` and the run
+   succeeds, as for a requested service today. Any other status fails the run
+   with `<name> failed: exited with status <n>`, and Roadie exits with 1.
+9. A service that exits while the steps before the served one still build is
+   not watched: the step that uses it fails by itself, as today.
+
+Restarting:
+
+10. A restart builds first. Roadie prints `restarting <names>`, takes the run
+    lock (waiting as a run does), and builds the steps those services depend on
+    that are not services. Each is fingerprinted afresh, so an unchanged one is
+    reused and a changed one is rebuilt and recorded. The lock is then
+    released. If a build fails, Roadie prints the failure and `<names> not
+    restarted`, and every service stays up as it was.
+11. After the build, each service is stopped and started again with the same
+    command, environment, port and readiness check, through
+    `Service.restart(run, value)`. By default that starts the command the
+    `RunningProcess` now remembers and keeps the other fields of a subclass of
+    it. `build` is not called again, so storage and ports the step chose stay.
+    Once ready, Roadie prints `<name> is up: <url>`. Services that depend on
+    it keep running. A service is restarted even when nothing it uses changed.
+12. If a service does not come back, Roadie prints the failure and `<name> is
+    down`, and the run goes on; the next restart tries again. Only an exit
+    Roadie did not cause ends the run (decision 8).
+13. A step that writes an executable puts it in place by renaming, because a
+    running program's file cannot be written over (Facts, 2027-01-01).
+14. Ctrl-C during a restart ends the run, stopping everything. The values that
+    a rebuild replaces are torn down when the run ends. `--report` gets the
+    same step events for a rebuild as for a build, and the run still has one
+    `run-start` and one `run-end`.
+
+The terminal:
+
+15. Every service starts with standard input from the null device, the
+    requested one included. A service class that sets `keeps_stdin = True`
+    keeps the terminal when requested, and Roadie then reads no commands. This
+    changes today's default.
+16. While it serves, Roadie reads one command per line: `r` restarts every
+    service except the requested one, or the requested one when it is alone;
+    `r <name>` restarts that service; `s` prints each service as `up` or
+    `down` with its URL; `q` ends the run as Ctrl-C does; `h` lists the
+    commands. Anything else prints `unknown command: <line> (h for help)`. An
+    unknown service name prints the names there are.
+17. The line for the requested service becomes `<name> is up: <url> (h for
+    help, Ctrl-C to stop)` when Roadie reads commands, and stays as it is
+    otherwise. Roadie reads only when standard input is a terminal and Roadie
+    is in its foreground process group, since reading from the background would
+    stop it. Lines typed during a restart are read after it. An end of input
+    stops the reading, not the run.
+
+From elsewhere:
+
+18. `roadie --restart NAME` asks a run that is serving in this project to
+    restart `NAME`, prints `asked run <pid> to restart <name>`, and exits
+    without loading the build file or taking the run lock. The outcome is
+    printed by the serving run. It fails when no run is serving, when that run
+    has no such service (naming those it has), and when several are serving
+    (listing their PIDs). `--pid N` chooses one, and defaults to
+    `ROADIE_RUN_PID` when that run is serving, so a program in the stack
+    reaches its own.
+19. A serving run keeps a file `target/roadie/serving/<pid>.json` with its
+    services' names and holds an operating-system lock on it, so the file of a
+    killed run is recognised and removed. Requests are files beside it, which
+    the run looks for once a second. `--clean` leaves that directory alone.
+
+Not in this build: restarting when a file is saved, and keeping the stack up
+when a service crashes (both in the backlog); restarting services that depend
+on a restarted one; Windows, which is suspended; and Niva's move to these
+helpers, which is Niva's change.
+
+**Acceptance check.**
+
+- `TMPDIR=/var/tmp uv run roadie checks` passes here. If its only failure is
+  the five-megabyte server test, it may be run once more; the log records
+  both runs.
+- CI passes on `ubuntu-latest` and `macos-latest`: the live clause.
+- R20.9's scenario passes as part of the suite.
+
+**Author actions at completion.** None beyond the grant below.
+
+- Grant: the executor pushes `main` after R20.9 and pushes `R20: Fix` commits
+  for a failing CI clause, up to three CI runs.
+  AUTHOR:grantedgranted
+
+### Patches
+
+- [ ] **R20.1: Never report an exited server ready.**
+  Decision 6, and the exit status kept on the failure so R20.2 can read it;
+  messages are unchanged. Test: the process has exited while another listener
+  answers on the port; the start fails with `exited with status <n> before
+  becoming ready`.
+- [ ] **R20.2: Start a service on a free port.**
+  Decisions 1 to 5 and 7, with the spec's Step helpers sentence. Tests: the
+  preferred port is free; it is busy; it was busy and its listener has
+  closed; `busy_status` retries; the port is taken during the start with no
+  `busy_status`; another status does not retry; the cap is reached; the
+  environment follows the port; `HttpService` keeps its `health_path`.
+- [ ] **R20.3: End the run when any live service exits.**
+  Decisions 8 and 9, with the spec's Requested result section. Tests: a
+  service the served one depends on exits with 0 and with 3; the others are
+  torn down; Ctrl-C and SIGTERM still end the wait with exit 0; a deployment
+  without a `process` is not watched.
+- [ ] **R20.4: Start a stopped service again with its own settings.**
+  Decision 11's `RunningProcess` command and `Service.restart`, not yet called
+  by a run. Tests: same arguments, environment, port and health path; a
+  subclass's extra fields are kept; a port taken meanwhile fails.
+- [ ] **R20.5: Rebuild a service's changed inputs during a run.**
+  Decisions 10 and 13, in the engine, not yet called by a run. Tests: an
+  unchanged step is reused; a changed file rebuilds only what depends on it;
+  a later run reuses the new record; services are left running; the lock is
+  held during the rebuild and free after it, also when a step fails; a
+  `RustBinary` is rebuilt while its program runs.
+- [ ] **R20.6: Give the terminal to Roadie while it serves.**
+  Decisions 15 to 17 with `s`, `q` and `h`, the spec, and the backlog's User
+  manual line on standard input. Tests in a pseudo-terminal: each command, an
+  unknown one, end of input, `keeps_stdin`, no terminal, and a run in the
+  background that is not stopped.
+- [ ] **R20.7: Restart services from the terminal.**
+  `r` and `r <name>`, joining decisions 10 to 12 and 14, with the spec. Tests:
+  `r` leaves the requested service alone; a failed build leaves every PID
+  unchanged; a service that fails to start is down, the run goes on, and the
+  next `r` brings it back; two restarts in a row; Ctrl-C during a build;
+  `--jobs` 1 and 2; the report.
+- [ ] **R20.8: Restart a service from another process.**
+  Decisions 18 and 19, with the spec's Command line. Tests: each failure; two
+  serving runs and `--pid`; `ROADIE_RUN_PID`; the file of a killed run;
+  `--clean` while serving.
+- [ ] **R20.9: Drive a two-service stack through the CLI.**
+  A test runs the real `roadie` in a pseudo-terminal on a temporary project.
+  Its `web` service takes an `api` service, whose program is a built file.
+  `api` prefers a port the test holds, so it starts on another and the test's
+  listener is untouched. A broken edit and `r` leave `api` serving the old
+  content. A good edit and `r` serve the new content at the same URL, and `web`
+  keeps its PID. `roadie --restart api` from a second process restarts it
+  again. `api` is then killed: the run stops `web`, names `api` and exits 1.
+  The backlog's port item is deleted.
+
+**Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R20.build.log`
 
 ## Backlog
 
