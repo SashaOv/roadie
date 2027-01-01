@@ -431,6 +431,9 @@ class _Scheduler:
                 collect_traces(collector) if collector is not None else nullcontext(),
             ):
                 value = step.build(self.run)
+            if collector is not None and collector.failure is not None:
+                reason, cause = collector.failure
+                raise StepFailed(step._label(), reason) from cause
         except BaseException as error:
             # A program can fail because Ctrl-C stopped it; that step was interrupted.
             if isinstance(error, KeyboardInterrupt) or interrupt_requested():

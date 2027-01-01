@@ -14,6 +14,7 @@ from support import execute, git_init, tracing_only
 from roadie import cli
 from roadie.build import Attribute, Directory, File, Files, Step
 from roadie.engine.errors import RoadieError, StepFailed
+from roadie.engine.records import load_records
 from roadie.engine.run import Run
 
 
@@ -221,6 +222,54 @@ class _Logs:
     def assert_deleted(self) -> None:
         assert self.paths, "no trace log was created"
         assert all(not path.exists() for path in self.paths)
+
+
+@pytest.fixture
+def _empty_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the command directly, leaving the trace log empty on any platform."""
+    monkeypatch.setattr("roadie.engine.run.tracing_error", lambda: None)
+    monkeypatch.setattr("roadie.engine.process.traced_command", lambda args, log: args)
+
+
+# (spec) Enforcing declared inputs
+@pytest.mark.parametrize("failure", [None, "read", "read and remove"])
+def test_the_trace_log_must_be_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _empty_trace: None, failure: str | None
+) -> None:
+    root = tmp_path.resolve()
+    logs = _Logs(monkeypatch)
+    step = _located(Reader("pass"), "a", root)
+    if failure is None:
+        assert execute([step], root=root, enforce=True) == "ok"
+        assert "a" in load_records(root, root)
+    else:
+        read_text = Path.read_text
+        unlink = Path.unlink
+
+        def unreadable(path: Path, *args: str, **kwargs: str) -> str:
+            if path in logs.paths:
+                raise OSError("trace read failed")
+            return read_text(path, *args, **kwargs)
+
+        def cannot_remove(path: Path, missing_ok: bool = False) -> None:
+            if path in logs.paths:
+                raise OSError("trace cleanup failed")
+            unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+        if failure == "read and remove":
+            monkeypatch.setattr(Path, "unlink", cannot_remove)
+        with pytest.raises(StepFailed) as caught:
+            execute([step], root=root, enforce=True)
+        log = logs.paths[0]
+        expected = f"a failed: cannot read trace log {log}: trace read failed"
+        if failure == "read and remove":
+            expected += f"; cannot remove trace log {log}: trace cleanup failed"
+            assert log.exists()
+            unlink(log)
+        assert str(caught.value) == expected
+        assert "a" not in load_records(root, root)
+    logs.assert_deleted()
 
 
 # (spec) Enforcing declared inputs

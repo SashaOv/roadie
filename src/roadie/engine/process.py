@@ -49,6 +49,7 @@ OUTPUT_LINE_LIMIT = 65_536
 class TraceCollector:
     reads: set[Path] = field(default_factory=set)
     written: set[Path] = field(default_factory=set)
+    failure: tuple[str, OSError] | None = None
 
 
 _trace_collector: ContextVar[TraceCollector | None] = ContextVar(
@@ -293,15 +294,23 @@ def collect_traces(collector: TraceCollector) -> Generator[None]:
 
 
 def _absorb_trace(collector: TraceCollector, log: Path) -> None:
+    failure: tuple[str, OSError] | None = None
     try:
-        if log.is_file():
-            read, written = parse_trace(log.read_text(errors="surrogateescape"))
-            collector.reads.update(read)
-            collector.written.update(written)
-    except OSError:
-        pass
+        text = log.read_text(errors="surrogateescape")
+    except OSError as error:
+        failure = (f"cannot read trace log {log}: {error.strerror or error}", error)
+    else:
+        read, written = parse_trace(text)
+        collector.reads.update(read)
+        collector.written.update(written)
     finally:
-        log.unlink(missing_ok=True)
+        try:
+            log.unlink(missing_ok=True)
+        except OSError as error:
+            cleanup = f"cannot remove trace log {log}: {error.strerror or error}"
+            failure = (cleanup, error) if failure is None else (f"{failure[0]}; {cleanup}", failure[1])
+        if collector.failure is None:
+            collector.failure = failure
 
 
 def port_is_busy(port: int) -> bool:

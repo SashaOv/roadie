@@ -2149,7 +2149,7 @@ tracing refusals have one home, the engine.
 
 ### Patches
 
-- [ ] **R19.1: Fail a step whose trace log cannot be read.** Decision 1,
+- [x] **R19.1: Fail a step whose trace log cannot be read.** Decision 1,
   and the spec sentence. Test: patch the read to raise `OSError`; the step
   fails with the message and the log is gone.
 - [ ] **R19.2: Move the Files listing into the engine.** Decision 2. No
@@ -2162,7 +2162,9 @@ tracing refusals have one home, the engine.
   and 6, with decision 4's two code comments. Tests move to `execute`; the
   CLI tests keep passing.
 
-**Builder log.** `logs/R19.build.log`
+**Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R19.build.log`
+
+**Evidence.** `~/.local/state/onespec/roadie-f230d5b2/R19.evidence.log`
 
 ## Backlog
 

@@ -631,9 +631,13 @@ nothing: a reusable step builds and records as usual. Each program a
 step runs through `_cmd` or `Command.run` runs as `strace -f -qq -xx -y
 --seccomp-bpf --kill-on-exit -e trace=open,openat,openat2 -e
 status=successful -o <log> <program> <arguments>`. The log is a
-temporary file, deleted once it is read, also when the step fails or is
-interrupted. Services (`_start_cmd`, `Command.start`) and reads by
-Roadie's own process are not traced.
+temporary file, deleted after the read is attempted, also when the step fails
+or is interrupted. If the log cannot be read, the step records nothing and
+fails under the Failures rules with `<name> failed: cannot read trace log
+<path>: <reason>`. If deletion also fails, the error includes the path of
+the remaining log and the reason it could not be removed. A readable, empty
+log is valid. Services (`_start_cmd`, `Command.start`) and reads by Roadie's
+own process are not traced.
 
 The program reads a file when the log has an open of it without
 `O_WRONLY`, and the file is a regular file inside the project root
