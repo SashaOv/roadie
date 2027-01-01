@@ -151,6 +151,13 @@ class _PtyRoadie:
             if time.monotonic() >= deadline or not self._read(deadline):
                 pytest.fail(f"missing {pattern!r} in {self.output.decode(errors='replace')}")
 
+    def expect_no_output(self, pattern: bytes, duration: float) -> None:
+        deadline = time.monotonic() + duration
+        while True:
+            assert re.search(pattern, self.output[self._cursor:]) is None
+            if time.monotonic() >= deadline or not self._read(deadline):
+                return
+
     def _read(self, deadline: float) -> bool:
         pending, _, _ = select.select([self.master], [], [], max(0, deadline - time.monotonic()))
         if not pending:
@@ -252,6 +259,17 @@ def _write_stack(root: Path) -> None:
     (root / "mode.txt").write_text("good")
     (root / "stack.py").write_text(_STACK_SERVER)
     write_build(root, _STACK)
+
+
+def _watch_stack(root: Path, *names: str) -> Path:
+    _write_stack(root)
+    build = root / "build.py"
+    source = build.read_text()
+    for name in names:
+        declaration = f"class {name}(Service):\n"
+        source = source.replace(declaration, declaration + "    restart_on_save = True\n")
+    build.write_text(source)
+    return build
 
 
 def _stack_pids(root: Path) -> tuple[int, int]:
@@ -806,6 +824,112 @@ def test_failed_first_start_exits_even_with_a_terminal(tmp_path: Path) -> None:
         roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
         assert roadie.finish() == 1
         assert b"stack is down" not in roadie.output
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_saved_files_restart_only_affected_services(tmp_path: Path, jobs: int) -> None:
+    build = _watch_stack(tmp_path, "Api", "Web")
+    build.write_text(build.read_text().replace(
+        "api: Attribute[Api]", "api: Attribute[Api]\n    files: Attribute[Files]",
+    ).replace("Web(api)", "Web(api, Files('web.txt'))"))
+    web_source = tmp_path / "web.txt"
+    web_source.write_text("first")
+    mode = tmp_path / "mode.txt"
+    with _pty_roadie(tmp_path, "--jobs", str(jobs)) as roadie:
+        api_port, web_port = _wait_for_stack(roadie)
+        roadie.expect(rb"watching for changes, h for help, Ctrl-C to stop")
+        first_api, first_web = _stack_pids(tmp_path)
+
+        mode.write_text(mode.read_text())
+        roadie.expect(rb"changed: mode.txt")
+        roadie.expect(rb"reused bundle")
+        roadie.send(b"s\n")
+        roadie.expect(rb"web up:")
+        assert _stack_pids(tmp_path) == (first_api, first_web)
+
+        mode.write_text("broken")
+        roadie.expect(rb"bundle failed: broken edit")
+        roadie.expect(rb"waiting for changes")
+        assert _stack_pids(tmp_path) == (first_api, first_web)
+        roadie.expect_no_output(rb"bundle failed: broken edit", 1.2)
+
+        mode.write_text("fixed")
+        roadie.expect(rb"changed: mode.txt")
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        fixed_api, same_web = _stack_pids(tmp_path)
+        assert fixed_api != first_api and same_web == first_web
+
+        web_source.write_text("second")
+        roadie.expect(rb"changed: web.txt")
+        roadie.expect(rb"web is up: http://127.0.0.1:" + str(web_port).encode())
+        api, web = _stack_pids(tmp_path)
+        assert api == fixed_api and web != first_web
+        roadie.send(b"r api\n")
+        roadie.expect(rb"reused bundle")
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        assert _stack_pids(tmp_path)[0] != fixed_api
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+
+
+# (spec) Requested result
+def test_watcher_observes_an_edit_made_during_a_rebuild(tmp_path: Path) -> None:
+    build = _watch_stack(tmp_path, "Api")
+    mode = tmp_path / "mode.txt"
+    with socket.create_server(("127.0.0.1", 0)) as gate:
+        gate.settimeout(15)
+        blocker = (
+            "import socket; "
+            f"s = socket.create_connection(('127.0.0.1', {gate.getsockname()[1]}), timeout=15); "
+            "s.recv(1); s.close()"
+        )
+        build.write_text(build.read_text().replace(
+            '"import threading; print(\'waiting in bundle\', flush=True); threading.Event().wait()"',
+            repr(blocker),
+        ))
+        with _pty_roadie(tmp_path, "--jobs", "2") as roadie:
+            api_port, _ = _wait_for_stack(roadie)
+            old_api, web = _stack_pids(tmp_path)
+            mode.write_text("blocking")
+            client, _ = gate.accept()
+            with client:
+                assert _stack_pids(tmp_path) == (old_api, web)
+                mode.write_text("saved during rebuild")
+                client.sendall(b"x")
+            ready = rb"api is up: http://127.0.0.1:" + str(api_port).encode()
+            roadie.expect(ready)
+            roadie.expect(rb"changed: mode.txt")
+            roadie.expect(ready)
+            assert (tmp_path / "target/roadie/bundle.txt").read_text() == "saved during rebuild"
+            assert _stack_pids(tmp_path)[1] == web
+            roadie.send(b"q\n")
+            assert roadie.finish() == 0
+
+
+# (spec) Requested result
+def test_headless_watched_stack_reloads_and_recovers_on_save(tmp_path: Path) -> None:
+    build = _watch_stack(tmp_path, "Api")
+    with _headless_roadie(tmp_path, "--jobs", "1") as roadie:
+        ports = _wait_for_stack(roadie)
+        original = _stack_pids(tmp_path)
+        build.write_text(build.read_text() + "\n# edited\n")
+        roadie.expect(rb"changed: build.py")
+        roadie.expect(rb"build.py changed; restarting the stack")
+        _wait_for_stack(roadie)
+        assert all(old != new for old, new in zip(original, _stack_pids(tmp_path), strict=True))
+
+        build.write_text(build.read_text() + "# next edit\n")
+        (tmp_path / "mode.txt").write_text("down")
+        roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
+        roadie.expect(rb"stack is down \(r to try again, q to stop\)")
+        (tmp_path / "mode.txt").write_text("good again")
+        roadie.expect(rb"changed: .*mode.txt")
+        restarted_ports = _wait_for_stack(roadie)
+        assert all(port_is_busy(port) for port in restarted_ports)
+        os.kill(roadie.pid, signal.SIGTERM)
+        assert roadie.finish() == 0
+    assert all(not port_is_busy(port) for port in {*ports, *restarted_ports})
 
 
 # (spec) Requested result

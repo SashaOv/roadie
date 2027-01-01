@@ -7,7 +7,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from roadie.engine.errors import StepFailed
+from roadie.engine.errors import RoadieError, StepFailed
 from roadie.engine.parameters import current_step
 from roadie.engine.prefix import parallel_output, reset_prefix, set_prefix
 from roadie.engine.process import (
@@ -24,6 +24,7 @@ from roadie.engine.root import project_root
 from roadie.engine.serving import RestartRequests, serving_requests
 from roadie.engine.sources import SourcesChanged
 from roadie.engine.step import Step
+from roadie.engine.watch import WATCH_INTERVAL, FileWatcher
 from roadie.system.terminal import TerminalInput
 
 if TYPE_CHECKING:
@@ -113,6 +114,7 @@ class Service(Step[Deployment]):
     once_per_run: ClassVar[bool] = True
     serves: ClassVar[bool] = True
     keeps_stdin: ClassVar[bool] = False
+    restart_on_save: ClassVar[bool] = False
 
     def teardown(self, value: Deployment) -> None:
         value.stop()
@@ -132,6 +134,11 @@ class Service(Step[Deployment]):
             terminal = None if self.keeps_stdin else TerminalInput.open(sys.stdin)
             hint = "h for help, Ctrl-C to stop" if terminal is not None else "Ctrl-C to stop"
             services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
+            watched = tuple(step for step in services if step.restart_on_save)
+            python_files = tuple(run._sources.digests) if run._sources is not None else ()
+            watcher = FileWatcher(watched, python_files) if watched else None
+            if watcher is not None:
+                hint = "watching for changes, h for help, Ctrl-C to stop"
             down: set[int] = set()
             registration = (
                 serving_requests(project_root(), [step._label() for step in services])
@@ -142,15 +149,21 @@ class Service(Step[Deployment]):
                 if run._stack_reload is not None:
                     run._stack_reload.started = True
                 if requests is not None:
-                    self._serve_loop(run, services, down, value, terminal, requests)
+                    self._serve_loop(run, services, down, value, terminal, requests, watcher)
+                if run._stack_reload is not None and run._stack_reload.ready:
+                    run._stack_reload.retry_files = watcher.files() if watcher is not None else ()
         except KeyboardInterrupt:
+            if run._stack_reload is not None:
+                run._stack_reload.ready = False
             request_stop()
 
     def _serve_loop(
         self, run: "Run", services: tuple["Service", ...], down: set[int], value: Deployment,
-        terminal: TerminalInput | None, requests: RestartRequests,
+        terminal: TerminalInput | None, requests: RestartRequests, watcher: FileWatcher | None,
     ) -> None:
         request_check = time.monotonic()
+        file_check = request_check + WATCH_INTERVAL
+        watch_error: str | None = None
         while not interrupt_requested():
             watching = _watched(run, services, down, value)
             if watching and _service_exited(list(watching.values())):
@@ -161,6 +174,22 @@ class Service(Step[Deployment]):
                 request_check = time.monotonic() + 1
                 if self._remote_commands(run, services, down, requests):
                     return
+            if watcher is not None and time.monotonic() >= file_check:
+                file_check = time.monotonic() + WATCH_INTERVAL
+                try:
+                    change = watcher.poll()
+                except RoadieError as error:
+                    if str(error) != watch_error:
+                        watch_error = str(error)
+                        print(error, file=sys.stderr, flush=True)
+                        print("waiting for changes", flush=True)
+                else:
+                    watch_error = None
+                    if change is not None:
+                        print(change.describe(project_root()), flush=True)
+                        selected = tuple(step for step in services if id(step) in change.services)
+                        if self._restart_services(run, services, selected, down, on_save=True):
+                            return
             if terminal is not None:
                 try:
                     line = terminal.poll()
@@ -228,16 +257,16 @@ class Service(Step[Deployment]):
 
     def _restart_services(
         self, run: "Run", services: tuple["Service", ...], selected: tuple["Service", ...],
-        down: set[int],
+        down: set[int], *, on_save: bool = False,
     ) -> bool:
         monitor = _RestartMonitor(_watched(run, services, down, run[self]))
         swap = False
         try:
             with monitor.watch():
                 try:
-                    if run._check_sources is not None:
-                        run._check_sources()
-                    self._restart_selected(run, selected, down, monitor)
+                    if run._sources is not None:
+                        run._sources.check(project_root())
+                    self._restart_selected(run, selected, down, monitor, on_save=on_save)
                 except SourcesChanged as changed:
                     swap = self._prepare_replacement(run, changed)
         except KeyboardInterrupt:
@@ -271,31 +300,41 @@ class Service(Step[Deployment]):
 
     def _restart_selected(
         self, run: "Run", selected: tuple["Service", ...], down: set[int], monitor: _RestartMonitor,
+        *, on_save: bool,
     ) -> None:
         selected = tuple(step for step in selected if _can_restart(step, run[step]))
         if not selected:
             return
         names = ", ".join(step._label() for step in selected)
-        print(f"restarting {names}", flush=True)
+        if not on_save:
+            print(f"restarting {names}", flush=True)
         rebuild = run._rebuild
         assert rebuild is not None
         try:
-            rebuild(selected)
+            fingerprints = rebuild(selected)
         except SourcesChanged:
             raise
         except (Exception, SystemExit) as error:
             if interrupt_requested():
                 raise KeyboardInterrupt from error
             print(error, file=sys.stderr, flush=True)
-            print(f"{names} not restarted", flush=True)
+            print("waiting for changes" if on_save else f"{names} not restarted", flush=True)
         else:
+            if on_save:
+                selected = tuple(
+                    step for step in selected
+                    if run._service_fingerprints.get(id(step)) != fingerprints[id(step)]
+                )
+                if selected:
+                    print(f"restarting {', '.join(step._label() for step in selected)}", flush=True)
             for step in selected:
                 if interrupt_requested():
                     raise KeyboardInterrupt
-                self._restart_one(step, run, down, monitor)
+                self._restart_one(step, run, down, monitor, fingerprints[id(step)])
 
     def _restart_one(
         self, step: "Service", run: "Run", down: set[int], monitor: _RestartMonitor,
+        fingerprint: str,
     ) -> None:
         name = step._label()
         value = run[step]
@@ -333,6 +372,7 @@ class Service(Step[Deployment]):
                 monitor.add(step, value)
             return
         run._values[id(step)] = started
+        run._service_fingerprints[id(step)] = fingerprint
         down.remove(id(step))
         monitor.add(step, started)
         print(f"{name} is up: {started.url}", flush=True)

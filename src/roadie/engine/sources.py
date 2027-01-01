@@ -35,6 +35,15 @@ class LoadedSources:
             if not path.is_file() or source_digest(path) != digest
         ]
 
+    def check(self, root: Path) -> None:
+        changed = self.changed()
+        if changed:
+            names = ", ".join(
+                str(path.relative_to(root) if path.is_relative_to(root) else path)
+                for path in changed
+            )
+            raise SourcesChanged(names)
+
 
 def source_digest(path: Path) -> str:
     try:

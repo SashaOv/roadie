@@ -2600,7 +2600,7 @@ events; Windows; and Niva's move, which is Niva's change.
   Decisions 29 to 31, in the engine, not yet called by a run. Tests: an edit, a
   new file, a deleted file, a new directory, a file replaced by renaming, an
   ignored file, several quick saves, and no listing while nothing changes.
-- [ ] **R20.15: Restart what a saved file affects**.
+- [x] **R20.15: Restart what a saved file affects**.
   Decisions 28, 32 and 33, and the waits for a change in decisions 26 and 29,
   with the spec. Tests: only the affected service gets a new PID; the same
   content restarts nothing; a failed build keeps every PID and is not repeated;

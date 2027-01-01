@@ -175,6 +175,8 @@ def run(
         targets = _targets(graph, names)
         serving = not prepare and not dry_run and any(step.serves for step in targets)
         sources = LoadedSources.capture(graph.build_files) if serving else None
+        if invocation.retry_watch is not None and sources is not None:
+            invocation.retry_watch.add_fixed_files(tuple(sources.digests))
         steps, leading = graph.scheduled(names)
         own = (
             {id(step): params for step, (_name, params) in zip(targets, ordered, strict=True)}
@@ -260,9 +262,10 @@ def _targets(graph: Graph, results: tuple[str, ...]) -> list[Step[Any]]:
 
 
 def main() -> None:
-    replacing = os.environ.pop(REPLACEMENT_VARIABLE, None) is not None
+    replacement = os.environ.pop(REPLACEMENT_VARIABLE, None)
+    replacing = replacement is not None
     use_fresh_imports = replacing or PREPARE_OPTION in sys.argv[1:]
-    invocation = StackReload.capture(replacing=replacing)
+    invocation = StackReload.capture(replacement=replacement)
     token = _invocation.set(invocation)
     try:
         with fresh_imports() if use_fresh_imports else nullcontext():

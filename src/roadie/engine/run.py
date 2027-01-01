@@ -51,7 +51,7 @@ from roadie.engine.records import (
 from roadie.engine.reload import StackReload
 from roadie.engine.report import Report
 from roadie.engine.root import project_root, use_project_root
-from roadie.engine.sources import LoadedSources, SourcesChanged
+from roadie.engine.sources import LoadedSources
 from roadie.engine.step import Composite, Step
 from roadie.system import tracing_error
 
@@ -62,8 +62,9 @@ _RETIRED_VALUE_LIMIT = 1024
 class Run:
     _jobs: int
     _service_steps: tuple[Step[Any], ...]
-    _rebuild: Callable[[Sequence[Step[Any]]], None] | None
-    _check_sources: Callable[[], None] | None
+    _rebuild: Callable[[Sequence[Step[Any]]], dict[int, str]] | None
+    _service_fingerprints: dict[int, str]
+    _sources: LoadedSources | None
     _stack_reload: StackReload | None
 
     def __init__(
@@ -76,7 +77,8 @@ class Run:
         self._values: dict[int, object] = {}
         self._service_steps = ()
         self._rebuild = None
-        self._check_sources = None
+        self._service_fingerprints = {}
+        self._sources = None
         self._stack_reload = None
         self._jobs = jobs
         # (spec) Step values
@@ -390,7 +392,11 @@ class _Scheduler:
             self.sources = LoadedSources.capture(self.sources.digests)
         self.run._service_steps = tuple(self.live.serving())
         self.run._rebuild = self._rebuild_services
-        self.run._check_sources = self._check_sources
+        self.run._service_fingerprints = {
+            id(step): self._fingerprints.get(id(step), self.outputs[id(step)])
+            for step in self.run._service_steps
+        }
+        self.run._sources = self.sources
         self.run._stack_reload = self.stack_reload
         try:
             for step in self.run._service_steps:
@@ -407,11 +413,12 @@ class _Scheduler:
             return self.result[-1] if self.result else None
         finally:
             self.run._rebuild = None
-            self.run._check_sources = None
+            self.run._service_fingerprints.clear()
+            self.run._sources = None
             self.run._stack_reload = None
             self.run._service_steps = ()
 
-    def _rebuild_services(self, services: Sequence[Step[Any]]) -> None:
+    def _rebuild_services(self, services: Sequence[Step[Any]]) -> dict[int, str]:
         needed: set[int] = set()
         pending = list(services)
         while pending:
@@ -435,7 +442,8 @@ class _Scheduler:
         previous_before_stop = set_before_stop(lambda: self.report_interrupt(rebuild))
         try:
             with run_scope():
-                self._check_sources()
+                if self.sources is not None:
+                    self.sources.check(project_root())
                 rebuild.schedule()
             if interrupt_requested():
                 raise KeyboardInterrupt
@@ -443,6 +451,7 @@ class _Scheduler:
             self.live.adopt(live)
             self.outputs.update(rebuild.outputs)
             self._fingerprints.update(rebuild._fingerprints)
+            return {id(step): rebuild.outputs[id(step)] for step in services}
         finally:
             try:
                 _teardown([
@@ -452,17 +461,6 @@ class _Scheduler:
             finally:
                 set_before_stop(previous_before_stop)
                 held.release()
-
-    def _check_sources(self) -> None:
-        """Require a fresh process before building with changed Python files."""
-        changed = self.sources.changed() if self.sources is not None else []
-        if changed:
-            root = project_root()
-            names = ", ".join(
-                str(path.relative_to(root) if path.is_relative_to(root) else path)
-                for path in changed
-            )
-            raise SourcesChanged(names)
 
     def _check_build(self) -> None:
         if self.interrupted:

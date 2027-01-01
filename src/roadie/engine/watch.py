@@ -11,6 +11,8 @@ from roadie.engine.inputs import run_scope
 from roadie.engine.parameters import current_step
 from roadie.engine.step import Step
 
+WATCH_INTERVAL = 0.5
+
 type _Stamp = tuple[int, int, int] | None
 
 
@@ -18,6 +20,12 @@ type _Stamp = tuple[int, int, int] | None
 class FileChange:
     paths: tuple[Path, ...]
     services: frozenset[int]
+
+    def describe(self, root: Path) -> str:
+        first = self.paths[0]
+        label = first.relative_to(root) if first.is_relative_to(root) else first
+        more = f" and {len(self.paths) - 1} more" if len(self.paths) > 1 else ""
+        return f"changed: {label}{more}"
 
 
 @dataclass(frozen=True)
@@ -77,11 +85,17 @@ class FileWatcher:
                 initial = _snapshot(step, stamps)
                 if initial.files:
                     self._watches.append(_Watch(step, frozenset(owners[key]), initial, initial))
-        if python_files:
-            initial = _Snapshot(frozenset(python_files), {
-                path: _read_stamp(path, stamps) for path in python_files
-            })
+        self.add_fixed_files(python_files)
+
+    def add_fixed_files(self, paths: Sequence[Path]) -> None:
+        added = frozenset(paths).difference(self.files())
+        if added:
+            stamps: dict[Path, _Stamp] = {}
+            initial = _Snapshot(added, {path: _read_stamp(path, stamps) for path in added})
             self._watches.append(_Watch(None, frozenset(), initial, initial))
+
+    def files(self) -> tuple[Path, ...]:
+        return tuple(sorted({path for watch in self._watches for path in watch.latest.files}))
 
     def poll(self) -> FileChange | None:
         """Return changed files after consecutive polls agree on their status."""

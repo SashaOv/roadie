@@ -569,8 +569,10 @@ Ctrl-C and SIGTERM stop both the preparation and the old stack. With
 `--report`, the preparation and replacement each record their own run.
 If the replacement fails before the stack is up, Roadie prints the failure
 and, with a terminal, `stack is down (r to try again, q to stop)`. Each `r`
-tries a fresh process. `q`, Ctrl-C and SIGTERM end the wait. Without a
-terminal the replacement exits 1. A failed first start exits immediately.
+tries a fresh process. If the old stack watched for changes, a save to a
+watched or loaded file also retries, even without a terminal. `q`, Ctrl-C
+and SIGTERM end the wait. With neither terminal nor watched files, a failed
+replacement exits 1. A failed first start exits immediately.
 
 A service that keeps the default `restart` and whose deployment holds no
 command from `_start_cmd` prints `<name> not restarted: its deployment has no
@@ -582,6 +584,23 @@ The default restart relaunches the command with its
 original environment, port and readiness check. A service whose launch
 fails stays down and can be restarted again. Rebuilds emit step events in
 the serving run's report.
+
+A service can set `restart_on_save = True` to watch its declared files and
+those of its prerequisites up to other services. The requested service's
+line then ends with `(watching for changes, h for help, Ctrl-C to stop)`.
+Watching works with or without a terminal. Roadie also watches the Python
+files the run loaded. Twice a second it checks file size, modification time
+and inode, and checks the containing directories up to the step's base
+directory. It relists declared files when one of these statuses changes.
+Changes settle when two checks agree. Roadie prints `changed: <path>` or
+`changed: <path> and <n> more`.
+
+Roadie rebuilds the affected services' prerequisites and restarts only
+services whose fingerprint changed since they last started. Saving unchanged
+content leaves their processes up. A failed rebuild leaves the old processes
+up, prints the failure and `waiting for changes`, and waits for another
+change. A save during a rebuild is observed after it. An explicit restart
+still relaunches the selected services when their fingerprints match.
 
 A serving run holds an operating-system lock on
 `target/roadie/serving/<pid>.json`, which lists its services. It checks for
