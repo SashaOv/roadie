@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import get_args, get_type_hints
 
 import pytest
-from support import Note, execute, isolate_repo, write_build
+from support import Note, execute, isolate_repo, run_output_memory_probe, write_build
 
 import roadie
 from roadie import cli
@@ -302,6 +302,10 @@ def test_requested_service_reads_the_terminal_input(
 def test_a_failing_command_keeps_only_the_stderr_tail(
     jobs: int, tmp_path: Path
 ) -> None:
+    run_output_memory_probe(Path(__file__), "_check_stderr_tail_memory", tmp_path, jobs)
+
+
+def _check_stderr_tail_memory(tmp_path: Path, jobs: int) -> None:
     class Command(Step[None]):
         def build(self, run: Run) -> None:
             self._cmd(
@@ -322,7 +326,7 @@ def test_a_failing_command_keeps_only_the_stderr_tail(
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 1_000_000
+    assert peak < 1_000_000, f"command output used {peak} bytes"
     assert str(error.value).endswith("reason")
     assert "x" * 2001 not in str(error.value)
 
@@ -330,6 +334,10 @@ def test_a_failing_command_keeps_only_the_stderr_tail(
 # (spec) Step helpers
 @pytest.mark.parametrize("jobs", [1, 2])
 def test_an_uncaptured_command_keeps_no_stdout(jobs: int, tmp_path: Path) -> None:
+    run_output_memory_probe(Path(__file__), "_check_uncaptured_stdout_memory", tmp_path, jobs)
+
+
+def _check_uncaptured_stdout_memory(tmp_path: Path, jobs: int) -> None:
     class Command(Step[None]):
         def build(self, run: Run) -> None:
             self._cmd(
@@ -346,7 +354,7 @@ def test_an_uncaptured_command_keeps_no_stdout(jobs: int, tmp_path: Path) -> Non
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 1_000_000
+    assert peak < 1_000_000, f"command output used {peak} bytes"
 
 
 # (spec) Step hooks

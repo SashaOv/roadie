@@ -111,6 +111,29 @@ def run_roadie(
     )
 
 
+def run_output_memory_probe(source: Path, probe: str, root: Path, *numbers: int) -> None:
+    # tracemalloc includes interpreter-wide allocations. Earlier tests can fill
+    # CPython's intern table until a path lookup resizes it during the probe.
+    script = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        "source, probe, root, *numbers = sys.argv[1:]\n"
+        "runpy.run_path(source)[probe](Path(root), *map(int, numbers))\n"
+    )
+    with tempfile.TemporaryFile() as errors:
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(source), probe, str(root), *map(str, numbers)],
+            cwd=Path(__file__).resolve().parent,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            check=False,
+            timeout=60,
+        )
+        if result.returncode:
+            errors.seek(max(0, errors.tell() - 8000))
+            raise AssertionError(errors.read().decode(errors="replace"))
+
+
 def write_build(directory: Path, source: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "build.py").write_text(f"from roadie.build import *\n\n{source}")

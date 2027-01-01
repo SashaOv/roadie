@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from support import FakeDeployment, Note, execute, write_build
+from support import FakeDeployment, Note, execute, run_output_memory_probe, write_build
 
 from roadie import cli
 from roadie.build import Attribute, Service, Step
@@ -167,6 +167,10 @@ def test_a_servers_output_is_prefixed(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_server_that_prints_five_megabytes_keeps_under_one(
     tmp_path: Path,
 ) -> None:
+    run_output_memory_probe(Path(__file__), "_check_server_output_memory", tmp_path)
+
+
+def _check_server_output_memory(tmp_path: Path) -> None:
     started: list[RunningProcess] = []
     printed = tmp_path / "printed"
 
@@ -197,7 +201,7 @@ def test_a_server_that_prints_five_megabytes_keeps_under_one(
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 1_000_000
+    assert peak < 1_000_000, f"server output used {peak} bytes"
     server = started[0]
     assert server.readers
     assert not any(reader.is_alive() for reader in server.readers)

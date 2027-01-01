@@ -2577,7 +2577,7 @@ events; Windows; and Niva's move, which is Niva's change.
 
 ### Extension patches
 
-- [ ] **R20.10: Make the five-megabyte test reliable**.
+- [x] **R20.10: Make the five-megabyte test reliable**.
   Find what allocates the 2.2 MB peak under `roadie checks` (Facts), and fix
   the server output's memory use or the measurement, whichever is wrong. The
   limit is not raised and the test not skipped to get there. Verified by three
