@@ -399,11 +399,15 @@ def _wait_for_ready(
 ) -> None:
     deadline = time.monotonic() + timeout
     while True:
+        if interrupt_requested():
+            raise KeyboardInterrupt
         is_ready = process.poll() is None and ready()
         return_code = process.poll()
         if return_code is not None:
             raise ServerExitedBeforeReady(process, return_code)
         if is_ready:
+            if interrupt_requested():
+                raise KeyboardInterrupt
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -470,6 +474,8 @@ def wait_interruptibly(process: subprocess.Popen[Any]) -> int:
     process exits, so a program that outlives Ctrl-C would hang the run.
     """
     while True:
+        if interrupt_requested():
+            raise KeyboardInterrupt
         try:
             return process.wait(timeout=0.1)
         except subprocess.TimeoutExpired:
@@ -489,6 +495,10 @@ def untrack_process(process: subprocess.Popen[Any]) -> None:
 
 def interrupt_requested() -> bool:
     return _interrupt.is_set()
+
+
+def wait_for_interrupt(timeout: float) -> bool:
+    return _interrupt.wait(timeout)
 
 
 def reset_interrupt() -> None:

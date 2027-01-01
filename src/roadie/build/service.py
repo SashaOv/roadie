@@ -1,13 +1,23 @@
 import subprocess
 import sys
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+import threading
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from roadie.engine.errors import StepFailed
+from roadie.engine.parameters import current_step
+from roadie.engine.prefix import parallel_output, reset_prefix, set_prefix
 from roadie.engine.process import (
+    OUTPUT_LINE_LIMIT,
     RunningProcess,
+    command_context,
     interrupt_requested,
     note_interrupt,
+    request_stop,
+    reset_interrupt,
 )
 from roadie.engine.step import Step
 from roadie.system.terminal import TerminalInput
@@ -24,6 +34,57 @@ class Deployment(Protocol):
     def url(self) -> str: ...
 
     def stop(self) -> None: ...
+
+
+@dataclass
+class _RestartMonitor:
+    processes: dict[int, tuple[str, subprocess.Popen[bytes]]]
+    exited: tuple[str, int] | None = None
+    _done: threading.Event = field(default_factory=threading.Event)
+    _guard: threading.Lock = field(default_factory=threading.Lock)
+
+    def _poll(self) -> None:
+        while not self._done.wait(0.1):
+            if interrupt_requested():
+                return
+            with self._guard:
+                for name, process in self.processes.values():
+                    status = process.poll()
+                    if status is not None:
+                        if interrupt_requested():
+                            return
+                        self.exited = (name, status)
+                        break
+            if self.exited is not None:
+                request_stop()
+                return
+
+    @contextmanager
+    def watch(self) -> Iterator[None]:
+        monitor = threading.Thread(target=self._poll)
+        try:
+            monitor.start()
+            yield
+        finally:
+            self._done.set()
+            if monitor.ident is not None:
+                monitor.join()
+
+    def remove(self, step: "Service") -> None:
+        with self._guard:
+            watched = self.processes.pop(id(step), None)
+        if watched is not None:
+            name, process = watched
+            status = process.poll()
+            if status is not None:
+                self.exited = (name, status)
+                raise KeyboardInterrupt
+
+    def add(self, step: "Service", deployment: Deployment) -> None:
+        process = getattr(deployment, "process", None)
+        if process is not None:
+            with self._guard:
+                self.processes[id(step)] = (step._label(), process)
 
 
 # (spec) Step kinds
@@ -66,16 +127,17 @@ class Service(Step[Deployment]):
         terminal = None if self.keeps_stdin else TerminalInput.open(sys.stdin)
         hint = "h for help, Ctrl-C to stop" if terminal is not None else "Ctrl-C to stop"
         print(f"{name} is up: {getattr(value, 'url', '')} ({hint})", flush=True)
-        services = run._service_steps or (self,)
-        watching = [
-            (step._label(), process)
-            for step in services
-            if (process := getattr(value if step is self else run[step], "process", None)) is not None
-        ]
+        services = tuple(step for step in run._service_steps if isinstance(step, Service)) or (self,)
+        down: set[int] = set()
+        if not _watched(run, services, down, value):
+            return
         try:
-            while watching and not interrupt_requested():
-                if self._service_exited(watching):
+            while not interrupt_requested():
+                watching = _watched(run, services, down, value)
+                if watching and _service_exited(list(watching.values())):
                     return
+                if not watching:
+                    time.sleep(0.1)
                 if terminal is not None:
                     try:
                         line = terminal.poll()
@@ -83,45 +145,152 @@ class Service(Step[Deployment]):
                         print(f"cannot read terminal commands: {error}", file=sys.stderr, flush=True)
                         terminal = None
                         continue
-                    if line is not None and self._terminal_command(line, services, run, value):
-                        note_interrupt()
-                        return
+                    if line is not None:
+                        command = line.strip()
+                        if command == "q":
+                            request_stop()
+                            return
+                        if self._terminal_command(line, services, run, down):
+                            return
         except KeyboardInterrupt:
-            note_interrupt()
-
-    @staticmethod
-    def _service_exited(watching: list[tuple[str, subprocess.Popen[bytes]]]) -> bool:
-        for name, process in watching:
-            try:
-                status = process.wait(timeout=0.1 / len(watching))
-            except subprocess.TimeoutExpired:
-                continue
-            if interrupt_requested():
-                note_interrupt()
-            elif status == 0:
-                print(f"{name} exited", flush=True)
-            else:
-                raise StepFailed(name, f"exited with status {status}")
-            return True
-        return False
+            request_stop()
 
     def _terminal_command(
-        self, line: str, services: tuple[Step[Any], ...], run: "Run", value: Deployment,
+        self, line: str, services: tuple["Service", ...], run: "Run", down: set[int],
     ) -> bool:
-        command = line.strip()
-        if command == "q":
-            return True
-        if command == "h":
-            print("s  show service status\nq  stop the run\nh  show help", flush=True)
-        elif command == "s":
+        command = line.strip().split(maxsplit=1)
+        if command == ["h"]:
+            print(
+                "r  restart services\nr <name>  restart one service\n"
+                "s  show service status\nq  stop the run\nh  show help", flush=True,
+            )
+        elif command == ["s"]:
             for step in services:
-                deployment = value if step is self else run[step]
+                deployment = run[step]
                 process = getattr(deployment, "process", None)
-                state = "up" if process is None or process.poll() is None else "down"
+                state = "down" if id(step) in down or (
+                    process is not None and process.poll() is not None
+                ) else "up"
                 print(f"{step._label()} {state}: {getattr(deployment, 'url', '')}", flush=True)
+        elif command and command[0] == "r":
+            selected = (
+                tuple(step for step in services if step._label() == command[1])
+                if len(command) == 2 else
+                tuple(step for step in services if step is not self) or (self,)
+            )
+            if selected:
+                return self._restart_services(run, services, selected, down)
+            names = ", ".join(step._label() for step in services)
+            print(f"unknown service: {command[1]} (available: {names})", flush=True)
         else:
             print(f"unknown command: {line} (h for help)", flush=True)
         return False
+
+    def _restart_services(
+        self, run: "Run", services: tuple["Service", ...], selected: tuple["Service", ...],
+        down: set[int],
+    ) -> bool:
+        names = ", ".join(step._label() for step in selected)
+        print(f"restarting {names}", flush=True)
+        monitor = _RestartMonitor(_watched(run, services, down, run[self]))
+        rebuild = run._rebuild
+        assert rebuild is not None
+        try:
+            with monitor.watch():
+                try:
+                    rebuild(selected)
+                except (Exception, SystemExit) as error:
+                    if interrupt_requested():
+                        raise KeyboardInterrupt from error
+                    print(error, file=sys.stderr, flush=True)
+                    print(f"{names} not restarted", flush=True)
+                else:
+                    for step in selected:
+                        if interrupt_requested():
+                            raise KeyboardInterrupt
+                        self._restart_one(step, run, down, monitor)
+        except KeyboardInterrupt:
+            if monitor.exited is None:
+                raise
+        if monitor.exited is not None:
+            reset_interrupt()
+            _finish_service_exit(*monitor.exited)
+            return True
+        return False
+
+    def _restart_one(
+        self, step: "Service", run: "Run", down: set[int], monitor: _RestartMonitor,
+    ) -> None:
+        name = step._label()
+        value = run[step]
+        monitor.remove(step)
+        try:
+            if id(step) not in down:
+                value.stop()
+                down.add(id(step))
+            with (
+                parallel_output(OUTPUT_LINE_LIMIT) if run._jobs > 1 else nullcontext(),
+                current_step(step),
+                command_context(inherit=step is self and step.keeps_stdin),
+            ):
+                token = set_prefix(name) if run._jobs > 1 else None
+                try:
+                    started = step.restart(run, value)
+                finally:
+                    if token is not None:
+                        sys.stdout.flush()
+                        reset_prefix(token)
+        except (Exception, SystemExit) as error:
+            if interrupt_requested():
+                raise KeyboardInterrupt from error
+            failure = str(error) if isinstance(error, StepFailed) else f"{name} failed: {error}"
+            print(failure, file=sys.stderr, flush=True)
+            process = getattr(value, "process", None)
+            if process is not None and process.poll() is not None:
+                down.add(id(step))
+            if id(step) in down:
+                print(f"{name} is down", flush=True)
+            else:
+                monitor.add(step, value)
+            return
+        run._values[id(step)] = started
+        down.remove(id(step))
+        monitor.add(step, started)
+        print(f"{name} is up: {started.url}", flush=True)
+
+
+def _watched(
+    run: "Run", services: tuple[Service, ...], down: set[int], value: Deployment,
+) -> dict[int, tuple[str, subprocess.Popen[bytes]]]:
+    watching: dict[int, tuple[str, subprocess.Popen[bytes]]] = {}
+    for step in services:
+        if id(step) in down:
+            continue
+        deployment = run[step] if run._service_steps else value
+        process = getattr(deployment, "process", None)
+        if process is not None:
+            watching[id(step)] = (step._label(), process)
+    return watching
+
+
+def _service_exited(watching: list[tuple[str, subprocess.Popen[bytes]]]) -> bool:
+    for name, process in watching:
+        try:
+            status = process.wait(timeout=0.1 / len(watching))
+        except subprocess.TimeoutExpired:
+            continue
+        if interrupt_requested():
+            note_interrupt()
+        else:
+            _finish_service_exit(name, status)
+        return True
+    return False
+
+
+def _finish_service_exit(name: str, status: int) -> None:
+    if status != 0:
+        raise StepFailed(name, f"exited with status {status}")
+    print(f"{name} exited", flush=True)
 
 
 # (spec) Step kinds

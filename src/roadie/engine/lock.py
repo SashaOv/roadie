@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -57,7 +58,9 @@ def clean_project(root: Path) -> None:
 
 
 # (spec) One run at a time
-def acquire_run_lock(root: Path) -> HeldLock:
+def acquire_run_lock(
+    root: Path, *, wait_for_interrupt: Callable[[float], bool] | None = None,
+) -> HeldLock:
     """Lock `run.lock`, waiting when another run holds it.
 
     The operating system releases the lock when the holder exits. The file
@@ -70,7 +73,12 @@ def acquire_run_lock(root: Path) -> HeldLock:
         if not lock_file(file, blocking=False):
             _refuse_parent(path)
             _announce(path)
-            lock_file(file, blocking=True)
+            if wait_for_interrupt is None:
+                lock_file(file, blocking=True)
+            else:
+                while not lock_file(file, blocking=False):
+                    if wait_for_interrupt(0.1):
+                        raise KeyboardInterrupt
         _write_token(file)
     except BaseException:
         file.close()

@@ -39,6 +39,7 @@ from roadie.engine.process import (
     request_stop,
     reset_interrupt,
     set_before_stop,
+    wait_for_interrupt,
 )
 from roadie.engine.progress import DryProgress, Progress
 from roadie.engine.records import (
@@ -57,6 +58,7 @@ _RETIRED_VALUE_LIMIT = 1024
 
 
 class Run:
+    _jobs: int
     _service_steps: tuple[Step[Any], ...]
     _rebuild: Callable[[Sequence[Step[Any]]], None] | None
 
@@ -65,10 +67,12 @@ class Run:
         *,
         locked: bool = False,
         env: Mapping[str, str] | None = None,
+        jobs: int = 1,
     ) -> None:
         self._values: dict[int, object] = {}
         self._service_steps = ()
         self._rebuild = None
+        self._jobs = jobs
         # (spec) Step values
         self.env: Mapping[str, str] = MappingProxyType(dict(env or {}))
         self.reused: set[int] = set()
@@ -317,15 +321,16 @@ class _Scheduler:
                 self.undeclared[id(step)] = missing
         self.progress.completed(step, missing=missing, reused=reused)
 
-    def report_interrupt(self) -> None:
+    def report_interrupt(self, activity: "_Scheduler | None" = None) -> None:
+        activity = activity or self
         with self._announce_lock:
             if self._announced:
                 return
             self._announced = True
-            with self.condition:
-                running_now = set(self.running)
+            with activity.condition:
+                running_now = set(activity.running)
                 names = [
-                    step._label() for step in self.plan.steps if id(step) in running_now
+                    step._label() for step in activity.plan.steps if id(step) in running_now
                 ]
                 names.extend(
                     step._label()
@@ -374,12 +379,15 @@ class _Scheduler:
         try:
             for step in self.run._service_steps:
                 if id(step) in self.plan.served:
+                    value = self.run[step]
                     try:
-                        step.serve(self.run, self.run[step])
+                        step.serve(self.run, value)
                     except (KeyboardInterrupt, StepFailed):
                         raise
                     except BaseException as error:
                         raise StepFailed(step._label(), _reason(error)) from error
+                    if self.result and self.result[-1] is value:
+                        self.result[-1] = self.run[step]
             return self.result[-1] if self.result else None
         finally:
             self.run._rebuild = None
@@ -395,7 +403,7 @@ class _Scheduler:
                 pending.extend(step.dependencies())
         steps = [step for step in self.plan.steps if id(step) in needed]
         plan = _Plan.build(steps, requested=set(), leading=0, jobs=self.plan.jobs, dry=False)
-        run = Run(locked=self.run.locked, env=self.run.env)
+        run = Run(locked=self.run.locked, env=self.run.env, jobs=plan.jobs)
         live = _Live(run, plan.blockers)
         rebuild = _Scheduler(
             plan, run, live, run_lock=None, progress=self.progress,
@@ -405,10 +413,13 @@ class _Scheduler:
             if step.serves and step in self.live:
                 run._values[id(step)] = self.run[step]
 
-        held = acquire_run_lock(project_root())
+        held = acquire_run_lock(project_root(), wait_for_interrupt=wait_for_interrupt)
+        previous_before_stop = set_before_stop(lambda: self.report_interrupt(rebuild))
         try:
             with run_scope():
                 rebuild.schedule()
+            if interrupt_requested():
+                raise KeyboardInterrupt
             rebuild._check_build()
             self.live.adopt(live)
             self.outputs.update(rebuild.outputs)
@@ -420,6 +431,7 @@ class _Scheduler:
                     if not self.live.owns(step, value)
                 ])
             finally:
+                set_before_stop(previous_before_stop)
                 held.release()
 
     def _check_build(self) -> None:
@@ -445,6 +457,10 @@ class _Scheduler:
             with self.condition:
                 if self.failures:
                     return
+                if self._rebuild_from is not None and interrupt_requested():
+                    self.interrupted = True
+                    self.condition.notify_all()
+                    return
                 step = self.plan.next_ready(self.finished, self.running)
                 if step is None:
                     if self.running:
@@ -463,8 +479,10 @@ class _Scheduler:
                     and self.plan.next_ready(self.finished, self.running) is not None
                 ):
                     self.condition.wait()
-                if self.failures:
+                cancelled = self._rebuild_from is not None and interrupt_requested()
+                if self.failures or cancelled:
                     self.running.discard(id(step))
+                    self.interrupted = self.interrupted or cancelled
                     self.condition.notify_all()
                     return
             token = set_prefix(step._label()) if self.plan.jobs > 1 else None
@@ -728,7 +746,7 @@ def execute(
             held = acquire_run_lock(root)
             try:
                 values = _run_env((*config_env, *env))
-                run = Run(locked=locked, env=values)
+                run = Run(locked=locked, env=values, jobs=jobs)
                 with _run_environ(values):
                     if targets is None:
                         requested = {id(steps[-1])} if steps else set()
@@ -786,6 +804,8 @@ def _run_steps(
                     return None
                 if plan.served:
                     value = scheduler.serve()
+                    if interrupt_requested():
+                        outcome = "interrupted"
                 succeeded = True
             except KeyboardInterrupt:
                 outcome = "interrupted"

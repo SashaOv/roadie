@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import re
 import select
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import pytest
 from support import force_kill_pid, fork_pty, needs_pty, roadie_executable, write_build
+
+from roadie.engine.process import port_is_busy
 
 pytestmark = needs_pty
 
@@ -53,6 +56,68 @@ with subprocess.Popen(sys.argv[1:], process_group=0) as process:
         sys.exit(1)
     process.returncode = os.waitstatus_to_exitcode(status)
     sys.exit(process.returncode)
+"""
+
+_STACK = """\
+import sys
+from dataclasses import dataclass
+
+@dataclass(eq=False)
+class Bundle(File):
+    mode: Attribute[Files]
+
+    def build(self, run):
+        mode = self.resolve("mode.txt").read_text()
+        if mode == "broken":
+            raise ValueError("broken edit")
+        if mode == "blocking":
+            self._cmd(sys.executable, "-c",
+                      "import threading; print('waiting in bundle', flush=True); threading.Event().wait()")
+        artifact = run.artifact(self, ".txt")
+        artifact.write_text(mode)
+        return artifact
+
+@dataclass(eq=False)
+class Api(Service):
+    bundle: Attribute[Bundle]
+
+    def build(self, run):
+        return self._start_on_port(
+            lambda port: ((sys.executable, "stack.py", "api", str(port), str(run[self.bundle])), None),
+            timeout=5,
+        )
+
+@dataclass(eq=False)
+class Web(Service):
+    api: Attribute[Api]
+
+    def build(self, run):
+        return self._start_on_port(
+            lambda port: ((sys.executable, "stack.py", "web", str(port)), None), timeout=5,
+        )
+
+bundle = Bundle(Files("mode.txt"))
+api = Api(bundle)
+web = default_step(Web(api))
+"""
+
+_STACK_SERVER = """\
+import os
+import socket
+import sys
+from pathlib import Path
+
+name, port, *bundle = sys.argv[1:]
+if bundle and Path(bundle[0]).read_text() == "down":
+    raise SystemExit(4)
+with socket.socket() as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", int(port)))
+    server.listen()
+    Path(f"{name}.pid").write_text(str(os.getpid()))
+    while True:
+        client, _ = server.accept()
+        client.close()
 """
 
 
@@ -154,6 +219,24 @@ def _write_terminal_build(root: Path, *, keeps_stdin: bool = False) -> None:
     )
 
 
+def _write_stack(root: Path) -> None:
+    (root / "mode.txt").write_text("good")
+    (root / "stack.py").write_text(_STACK_SERVER)
+    write_build(root, _STACK)
+
+
+def _stack_pids(root: Path) -> tuple[int, int]:
+    return int((root / "api.pid").read_text()), int((root / "web.pid").read_text())
+
+
+def _wait_for_stack(roadie: _PtyRoadie) -> tuple[int, int]:
+    web = int(roadie.expect(rb"web is up: http://127.0.0.1:(\d+)")[1])
+    # The initial API command is printed before the web service becomes ready.
+    api = re.search(rb"stack\.py api (\d+)", roadie.output)
+    assert api is not None
+    return int(api[1]), web
+
+
 # (spec) Requested result
 def test_foreground_terminal_commands(tmp_path: Path) -> None:
     _write_terminal_build(tmp_path)
@@ -228,3 +311,75 @@ def test_piped_input_is_not_a_command_terminal(tmp_path: Path) -> None:
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_terminal_restart_handles_build_and_start_failures(
+    tmp_path: Path, jobs: int,
+) -> None:
+    _write_stack(tmp_path)
+    mode = tmp_path / "mode.txt"
+    with _pty_roadie(tmp_path, "--jobs", str(jobs), "--report", "run.jsonl") as roadie:
+        api_port, web_port = _wait_for_stack(roadie)
+        original_api, original_web = _stack_pids(tmp_path)
+        roadie.send(b"r missing\n")
+        roadie.expect(rb"unknown service: missing \(available: api, web\)")
+        mode.write_text("broken")
+        roadie.send(b"r\n")
+        roadie.expect(rb"bundle failed: broken edit")
+        roadie.expect(rb"api not restarted")
+        assert _stack_pids(tmp_path) == (original_api, original_web)
+
+        mode.write_text("down")
+        roadie.send(b"r\ns\n")
+        roadie.expect(rb"api failed: .*exited with status 4 before becoming ready")
+        roadie.expect(rb"api is down")
+        roadie.expect(rb"api down: http://127.0.0.1:" + str(api_port).encode())
+        roadie.expect(rb"web up: http://127.0.0.1:" + str(web_port).encode())
+        assert not port_is_busy(api_port)
+
+        mode.write_text("good again")
+        roadie.send(b"r\n")
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        new_api, web = _stack_pids(tmp_path)
+        assert new_api != original_api and web == original_web
+        roadie.send(b"r api\n")
+        roadie.expect(rb"reused bundle")
+        roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+        newest_api, web = _stack_pids(tmp_path)
+        assert newest_api != new_api and web == original_web
+        roadie.send(b"r web\n")
+        roadie.expect(rb"web is up: http://127.0.0.1:" + str(web_port).encode())
+        api, web = _stack_pids(tmp_path)
+        assert api == newest_api and web != original_web
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+    assert not port_is_busy(api_port) and not port_is_busy(web_port)
+    events = [json.loads(line) for line in (tmp_path / "run.jsonl").read_text().splitlines()]
+    assert sum(event["event"] == "run-start" for event in events) == 1
+    assert sum(event["event"] == "run-end" for event in events) == 1
+    assert {event["outcome"] for event in events
+            if event["event"] == "step-end" and event["step"] == "bundle"} == {"built", "failed", "reused"}
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("cause", ["keyboard", "crash"])
+def test_stack_stops_during_a_rebuild(tmp_path: Path, jobs: int, cause: str) -> None:
+    _write_stack(tmp_path)
+    with _pty_roadie(tmp_path, "--jobs", str(jobs), "--report", "run.jsonl") as roadie:
+        api_port, web_port = _wait_for_stack(roadie)
+        (tmp_path / "mode.txt").write_text("blocking")
+        roadie.send(b"r\n")
+        roadie.expect(rb"waiting in bundle\r?\n")
+        if cause == "keyboard":
+            roadie.send(b"\x03")
+            roadie.expect(rb"interrupted: stopping bundle, api, web")
+            assert roadie.finish() == 0, roadie.output.decode(errors="replace")
+        else:
+            api, _ = _stack_pids(tmp_path)
+            os.kill(api, signal.SIGTERM)
+            roadie.expect(rb"api failed: exited with status -15")
+            assert roadie.finish() == 1
+    assert not port_is_busy(api_port) and not port_is_busy(web_port)

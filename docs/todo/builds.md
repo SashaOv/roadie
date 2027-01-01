@@ -2388,7 +2388,7 @@ helpers, which is Niva's change.
   manual line on standard input. Tests in a pseudo-terminal: each command, an
   unknown one, end of input, `keeps_stdin`, no terminal, and a run in the
   background that is not stopped.
-- [ ] **R20.7: Restart services from the terminal.**
+- [x] **R20.7: Restart services from the terminal.**
   `r` and `r <name>`, joining decisions 10 to 12 and 14, with the spec. Tests:
   `r` leaves the requested service alone; a failed build leaves every PID
   unchanged; a service that fails to start is down, the run goes on, and the

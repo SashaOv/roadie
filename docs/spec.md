@@ -538,9 +538,19 @@ a process. When one exits, Roadie tears down the others. Status 0 prints
 exited with status <n>`. The watch begins after the build has finished.
 
 When Roadie owns the foreground terminal, it reads one command per line.
-`s` shows whether each service is up or down and its URL, `q` stops the run
-as Ctrl-C does, and `h` lists the commands. Other lines print `unknown
-command: <line> (h for help)`. End of input stops reading commands.
+`r` restarts the other live services, or the requested service when it is
+alone. `r <name>` restarts that service. `s` shows whether each service is
+up or down and its URL, `q` stops the run as Ctrl-C does, and `h` lists the
+commands. Other lines print `unknown command: <line> (h for help)`. End of
+input stops reading commands.
+
+A restart takes the run lock, fingerprints and builds the selected services'
+non-service prerequisites, and releases the lock. If a build fails, the stack
+continues running. Otherwise Roadie stops each selected service and calls
+`Service.restart(run, value)`. The default relaunches the command with its
+original environment, port and readiness check. A service whose launch
+fails stays down and can be restarted again. Rebuilds emit step events in
+the serving run's report.
 
 ### Run report
 
