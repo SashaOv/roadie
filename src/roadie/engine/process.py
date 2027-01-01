@@ -87,7 +87,14 @@ class RunningProcess:
     readers: tuple[threading.Thread, ...] = ()
     _launch: _ServerLaunch | None = field(default=None, kw_only=True, repr=False, compare=False)
 
+    def extend[T: "RunningProcess"](self, cls: type[T], **fields: Any) -> T:
+        """Wrap this server in a deployment subclass and keep its launch settings."""
+        return cls(self.process, self.url, self.readers, _launch=self._launch, **fields)
+
     def stop(self) -> None:
+        self.stop_process()
+
+    def stop_process(self) -> None:
         """Signal the process tree with SIGTERM, wait up to 10 seconds, then
         send SIGKILL, and kill any descendant that outlives its parent."""
         untrack_process(self.process)

@@ -561,7 +561,10 @@ stack continues running.
 A service that keeps the default `restart` and whose deployment holds no
 command from `_start_cmd` prints `<name> not restarted: its deployment has no
 saved command` and is not stopped. Otherwise Roadie stops each selected service and calls
-`Service.restart(run, value)`. The default relaunches the command with its
+`Service.restart(run, value)`. For a `RunningProcess`, Roadie calls
+`stop_process()` during restart and calls `stop()` at teardown. A subclass
+can override `stop()` to release resources when the run ends.
+The default restart relaunches the command with its
 original environment, port and readiness check. A service whose launch
 fails stays down and can be restarted again. Rebuilds emit step events in
 the serving run's report.
@@ -759,6 +762,9 @@ unique to the step and the suffix, and creates its parent directory.
 `_cmd` runs it to completion, and `_start_cmd` starts
 a server and returns a `RunningProcess` once it is ready. The docstrings of
 `Command.run` and `Command.start` specify output, options, and readiness.
+`RunningProcess.extend(cls, **fields)` creates a deployment of the
+`RunningProcess` subclass `cls`, keeping the existing process, URL, output
+readers and saved launch settings, and setting the subclass fields.
 `_start_on_port` chooses a free port, calls a function for the command and
 environment at that port, and retries port collisions as its docstring describes.
 A command that cannot start fails with `<step> failed: cannot run <program>:

@@ -2582,7 +2582,7 @@ events; Windows; and Niva's move, which is Niva's change.
   the server output's memory use or the measurement, whichever is wrong. The
   limit is not raised and the test not skipped to get there. Verified by three
   full `roadie checks` runs in which it passes.
-- [ ] **R20.11: Let a step extend a deployment and keep it restartable**.
+- [x] **R20.11: Let a step extend a deployment and keep it restartable**.
   Decisions 20 and 21, with the spec. Tests: a subclass with its own fields
   restarts with them; its cleanup in `stop` runs once, when the run ends.
 - [ ] **R20.12: Restart the stack in a fresh process after a build-file edit**.

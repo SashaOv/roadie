@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -512,9 +512,9 @@ def test_port_retries_only_startup_collisions(
 def test_restart_uses_the_original_launch_settings(
     occupied: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, kw_only=True)
     class Deployment(RunningProcess):
-        storage: Path = tmp_path
+        storage: Path
 
     server = fake_server(None)
     script = tmp_path / "serve.py"
@@ -538,9 +538,11 @@ def test_restart_uses_the_original_launch_settings(
         sys.executable, str(script), str(port), "argument",
         port=port, environment={"PYTHONPATH": str(FIXTURES)}, health_path="/health", timeout=5,
     )
-    deployment = Deployment(launched.process, launched.url, launched.readers, _launch=launched._launch)
-    deployment = replace(deployment, storage=tmp_path / "storage")
-    deployment.stop()
+    deployment = launched.extend(Deployment, storage=tmp_path / "storage")
+    assert deployment.process is launched.process
+    assert deployment.url == launched.url
+    assert deployment.readers == launched.readers
+    deployment.stop_process()
     monkeypatch.setenv("ORIGINAL", "after")
     if occupied:
         with socket.socket() as listener:

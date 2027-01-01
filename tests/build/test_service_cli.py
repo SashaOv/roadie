@@ -535,6 +535,51 @@ def test_restart_leaves_a_service_without_a_saved_command_up(tmp_path: Path) -> 
 
 
 # (spec) Requested result
+@pytest.mark.parametrize("failed_launch", [False, True])
+def test_restart_keeps_deployment_fields_and_cleans_up_once(
+    tmp_path: Path, failed_launch: bool,
+) -> None:
+    _write_stack(tmp_path)
+    build = tmp_path / "build.py"
+    start_api = 'return self._start_on_port(\n            lambda port: ((sys.executable, "stack.py", "api"'
+    build.write_text(
+        build.read_text().replace(
+            "@dataclass(eq=False)\nclass Api",
+            "from pathlib import Path\n\n"
+            "@dataclass(frozen=True, kw_only=True)\n"
+            "class ApiProcess(RunningProcess):\n"
+            "    cleanup: Path\n\n"
+            "    def stop(self):\n"
+            "        super().stop()\n"
+            "        with self.cleanup.open('a') as stream:\n"
+            "            stream.write('cleaned\\n')\n\n"
+            "@dataclass(eq=False)\nclass Api",
+        ).replace(start_api, start_api.replace("return", "server ="), 1).replace(
+            "timeout=5,\n        )\n", "timeout=5,\n        )\n"
+            "        return server.extend(ApiProcess, cleanup=self.resolve('cleanup.log'))\n", 1,
+        )
+    )
+    cleanup = tmp_path / "cleanup.log"
+    with _pty_roadie(tmp_path) as roadie:
+        api_port, _ = _wait_for_stack(roadie)
+        original = _stack_pids(tmp_path)
+        if failed_launch:
+            (tmp_path / "mode.txt").write_text("down")
+        roadie.send(b"r api\n")
+        if failed_launch:
+            roadie.expect(rb"api is down")
+            assert not port_is_busy(api_port)
+        else:
+            roadie.expect(rb"api is up: http://127.0.0.1:" + str(api_port).encode())
+            api, web = _stack_pids(tmp_path)
+            assert api != original[0] and web == original[1]
+        assert not cleanup.exists()
+        roadie.send(b"q\n")
+        assert roadie.finish() == 0
+    assert cleanup.read_text() == "cleaned\n"
+
+
+# (spec) Requested result
 # (spec) Reusing a step
 @pytest.mark.parametrize("edited", ["build.py", "helper.py", "sub/build.py"])
 def test_restart_refuses_any_edit_to_a_loaded_file(tmp_path: Path, edited: str) -> None:

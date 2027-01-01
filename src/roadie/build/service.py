@@ -266,7 +266,10 @@ class Service(Step[Deployment]):
         monitor.remove(step)
         try:
             if id(step) not in down:
-                value.stop()
+                if isinstance(value, RunningProcess):
+                    value.stop_process()
+                else:
+                    value.stop()
                 down.add(id(step))
             with (
                 parallel_output(OUTPUT_LINE_LIMIT) if run._jobs > 1 else nullcontext(),
