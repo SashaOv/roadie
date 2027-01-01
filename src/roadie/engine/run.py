@@ -53,10 +53,12 @@ from roadie.engine.step import Composite, Step
 from roadie.system import tracing_error
 
 _records = threading.Lock()
+_RETIRED_VALUE_LIMIT = 1024
 
 
 class Run:
     _service_steps: tuple[Step[Any], ...]
+    _rebuild: Callable[[Sequence[Step[Any]]], None] | None
 
     def __init__(
         self,
@@ -66,6 +68,7 @@ class Run:
     ) -> None:
         self._values: dict[int, object] = {}
         self._service_steps = ()
+        self._rebuild = None
         # (spec) Step values
         self.env: Mapping[str, str] = MappingProxyType(dict(env or {}))
         self.reused: set[int] = set()
@@ -179,10 +182,13 @@ class _Plan:
 class _Live:
     """The steps a run has built and not yet torn down, in start order."""
 
+    _retired: dict[tuple[int, int], tuple[Step[Any], object]]
+
     def __init__(self, run: Run, blockers: dict[int, set[int]]) -> None:
         self._run = run
         self._blockers = blockers
         self._steps: list[Step[Any]] = []
+        self._retired = {}
 
     def add(self, step: Step[Any], value: object) -> None:
         self._run._values[id(step)] = value
@@ -190,6 +196,31 @@ class _Live:
 
     def replace(self, step: Step[Any], value: object) -> None:
         self._run._values[id(step)] = value
+
+    def adopt(self, staged: "_Live") -> None:
+        """Keep the rebuilt values and retain superseded resources until teardown."""
+        retired = self._retired.copy()
+        for step in staged._steps:
+            value = staged._run[step]
+            retired.pop((id(step), id(value)), None)
+            if step in self and type(step).teardown is not Step.teardown:
+                old = self._run[step]
+                if old is not value:
+                    retired[id(step), id(old)] = (step, old)
+        if len(retired) > _RETIRED_VALUE_LIMIT:
+            raise RoadieError("too many replaced build values to keep; stop and start Roadie again")
+
+        first_service = next(
+            (index for index, step in enumerate(self._steps) if step.serves), len(self._steps)
+        )
+        added: list[Step[Any]] = []
+        for step in staged._steps:
+            if step not in self:
+                added.append(step)
+            self.replace(step, staged._run._values.pop(id(step)))
+        self._steps[first_service:first_service] = added
+        self._retired = retired
+        staged._steps.clear()
 
     def take_due(self, finished: set[int]) -> list[tuple[Step[Any], object]]:
         due = [step for step in self._steps if self._blockers[id(step)].issubset(finished)]
@@ -200,7 +231,15 @@ class _Live:
     def take_all(self) -> list[tuple[Step[Any], object]]:
         expired = [(step, self._run._values.pop(id(step))) for step in reversed(self._steps)]
         self._steps.clear()
+        expired.extend(reversed(self._retired.values()))
+        self._retired.clear()
         return expired
+
+    def owns(self, step: Step[Any], value: object) -> bool:
+        return (
+            (step in self and self._run[step] is value)
+            or (id(step), id(value)) in self._retired
+        )
 
     def serving(self) -> list[Step[Any]]:
         return [step for step in self._steps if step.serves]
@@ -219,11 +258,13 @@ class _Scheduler:
         run_lock: HeldLock | None,
         progress: Progress,
         enforce: bool = False,
+        rebuild_from: "_Scheduler | None" = None,
     ) -> None:
         self.plan = plan
         self.run = run
         self.live = live
         self.enforce = enforce
+        self._rebuild_from = rebuild_from
         self.traces: dict[int, TraceCollector] = {}
         self.undeclared: dict[int, list[str]] = {}
         self._listed: set[Path] | None = None
@@ -234,6 +275,7 @@ class _Scheduler:
         self.failures: list[BaseException] = []
         self.interrupted = False
         self.outputs: dict[int, str] = {}
+        self._fingerprints: dict[int, str] = {}
         self.started: set[int] = set()
         self.guards = {
             id(step): threading.Lock() for step in plan.steps if step.deferred
@@ -328,6 +370,7 @@ class _Scheduler:
             self.run_lock.release()
         self.progress.finished()
         self.run._service_steps = tuple(self.live.serving())
+        self.run._rebuild = self._rebuild_services
         try:
             for step in self.run._service_steps:
                 if id(step) in self.plan.served:
@@ -339,7 +382,54 @@ class _Scheduler:
                         raise StepFailed(step._label(), _reason(error)) from error
             return self.result[-1] if self.result else None
         finally:
+            self.run._rebuild = None
             self.run._service_steps = ()
+
+    def _rebuild_services(self, services: Sequence[Step[Any]]) -> None:
+        needed: set[int] = set()
+        pending = list(services)
+        while pending:
+            step = pending.pop()
+            if id(step) not in needed:
+                needed.add(id(step))
+                pending.extend(step.dependencies())
+        steps = [step for step in self.plan.steps if id(step) in needed]
+        plan = _Plan.build(steps, requested=set(), leading=0, jobs=self.plan.jobs, dry=False)
+        run = Run(locked=self.run.locked, env=self.run.env)
+        live = _Live(run, plan.blockers)
+        rebuild = _Scheduler(
+            plan, run, live, run_lock=None, progress=self.progress,
+            enforce=self.enforce, rebuild_from=self,
+        )
+        for step in steps:
+            if step.serves and step in self.live:
+                run._values[id(step)] = self.run[step]
+
+        held = acquire_run_lock(project_root())
+        try:
+            with run_scope():
+                rebuild.schedule()
+            rebuild._check_build()
+            self.live.adopt(live)
+            self.outputs.update(rebuild.outputs)
+            self._fingerprints.update(rebuild._fingerprints)
+        finally:
+            try:
+                _teardown([
+                    (step, value) for step, value in live.take_all()
+                    if not self.live.owns(step, value)
+                ])
+            finally:
+                held.release()
+
+    def _check_build(self) -> None:
+        if self.interrupted:
+            raise KeyboardInterrupt
+        if self.failures:
+            raise self.failures[0]
+        if self.undeclared:
+            names = [step._label() for step in self.plan.steps if id(step) in self.undeclared]
+            raise RoadieError(f"undeclared reads in {len(names)} steps: {', '.join(names)}")
 
     def _work(self, *, propagate: bool) -> None:
         token = None
@@ -426,7 +516,7 @@ class _Scheduler:
                         if id(step) in self.plan.requested and step in self.live:
                             self.result.append(self.run[step])
                         expired = (
-                            [] if self.failures
+                            [] if self.failures or self._rebuild_from is not None
                             else self.live.take_due(self.finished - self.plan.served)
                         )
                         self.condition.notify_all()
@@ -478,7 +568,10 @@ class _Scheduler:
 
     def _run_one(self, step: Step[Any]) -> None:
         step_fingerprint = fingerprint(step, outputs=self.outputs, env=self.run.env)
-        if step.deferred and id(step) not in self.plan.requested:
+        source = self._rebuild_from
+        if (source is None and step.deferred and id(step) not in self.plan.requested) or (
+            source is not None and step.serves
+        ):
             # A deferred step's output fingerprint is its step fingerprint, so a
             # consumer can be reused without it. The consumer builds it.
             with self.condition:
@@ -503,9 +596,15 @@ class _Scheduler:
                         self.started.add(id(step))
                     self.outputs[id(step)] = "dry"
         elif record is not None:
-            value = step.decode(record["value"])
+            borrow = (
+                source is not None and step in source.live
+                and source._fingerprints.get(id(step)) == step_fingerprint
+            )
+            value = source.run[step] if borrow and source is not None else step.decode(record["value"])
             self._record_reused(
-                step, lambda: self._kept(step, value, built=False, step_fingerprint=step_fingerprint)
+                step, lambda: self._kept(
+                    step, value, built=False, step_fingerprint=step_fingerprint, borrowed=borrow,
+                )
             )
         else:
             self._start_deferred(step)
@@ -540,9 +639,13 @@ class _Scheduler:
     def _kept(
         self, step: Step[Any], value: object, *, built: bool,
         step_fingerprint: str, elapsed: float | None = None, composite_reused: bool = False,
+        borrowed: bool = False,
     ) -> str:
         with self.condition:
-            self.live.add(step, value)
+            if borrowed:
+                self.run._values[id(step)] = value
+            else:
+                self.live.add(step, value)
         if built:
             value = step.publish(self.run, value)
             with self.condition:
@@ -552,6 +655,8 @@ class _Scheduler:
         output = _output_fingerprint(step, value, step_fingerprint)
         if not missing:
             _remember(step, step_fingerprint, output, value, run=self.run, built=built)
+        with self.condition:
+            self._fingerprints[id(step)] = step_fingerprint
         self.progress.built(step, elapsed)
         self._complete(step, missing, reused=not built or composite_reused)
         if not step.serves and self.plan.requested == {id(step)}:
@@ -566,6 +671,8 @@ class _Scheduler:
 
         A deferred step starts once. A consumer that needs it while it starts waits.
         """
+        if self._rebuild_from is not None:
+            return
         for dependency in step.dependencies():
             if not dependency.deferred:
                 continue
@@ -670,22 +777,7 @@ def _run_steps(
                 )
                 progress.run_start(names, plan.jobs)
                 value = scheduler.schedule()
-                if scheduler.interrupted:
-                    outcome = "interrupted"
-                    raise KeyboardInterrupt
-                if scheduler.failures:
-                    outcome = "failed"
-                    raise scheduler.failures[0]
-                if scheduler.undeclared:
-                    outcome = "failed"
-                    names = [
-                        step._label()
-                        for step in steps
-                        if id(step) in scheduler.undeclared
-                    ]
-                    raise RoadieError(
-                        f"undeclared reads in {len(names)} steps: {', '.join(names)}"
-                    )
+                scheduler._check_build()
                 for step in steps:
                     if step.deferred and id(step) not in requested and id(step) not in scheduler.started:
                         progress.not_started(step)

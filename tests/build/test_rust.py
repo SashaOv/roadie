@@ -359,6 +359,34 @@ def test_rust_binary_picks_executable_from_captured_cargo_json(
 
 
 # (spec) Step kinds
+@posix_only
+def test_rust_binary_can_be_rebuilt_while_its_previous_program_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve()
+    _cargo_workspace(root)
+    subprocess.run(["cargo", "generate-lockfile"], cwd=root, check=True, capture_output=True)
+    source = root / "app/src/main.rs"
+    old = (
+        'fn main() { let _ = std::io::stdin().read_line(&mut String::new()); '
+        'println!("old"); }'
+    )
+    source.write_text(old)
+    monkeypatch.chdir(root)
+    binary = RustBinary(CargoPackage("app"))
+    binary.name = binary.variable = "app"
+    binary.base_dir = root
+    executable = execute([binary], root=root)
+    with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as running:
+        source.write_text('fn main() { println!("new"); }')
+        assert execute([binary], root=root) == executable
+        assert running.poll() is None
+        assert subprocess.check_output([executable], timeout=5).strip() == b"new"
+        stdout, _ = running.communicate(b"go\n", timeout=5)
+        assert stdout.strip() == b"old"
+
+
+# (spec) Step kinds
 # (spec) Step helpers
 def test_a_rust_binary_build_prints_no_cargo_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

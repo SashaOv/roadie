@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from support import (
     EMITTER,
+    FakeDeployment,
     Stopped,
     Value,
     execute,
@@ -33,8 +34,113 @@ from roadie.build import TestResults as Results
 from roadie.build import Tests as Checks
 from roadie.engine.errors import StepFailed
 from roadie.engine.graph import Graph, load
+from roadie.engine.lock import lock_path
 from roadie.engine.root import use_project_root
 from roadie.engine.run import Run
+from roadie.system import lock as lock_file
+from roadie.system import unlock as unlock_file
+
+
+# (spec) Requested result
+@pytest.mark.parametrize("bounded", [False, True])
+def test_rebuild_refreshes_only_changed_inputs_and_owns_their_lifetime(
+    bounded: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("old")
+    seen: list[str] = []
+    cleaned: list[str] = []
+    deployment = FakeDeployment()
+    if bounded:
+        monkeypatch.setattr("roadie.engine.run._RETIRED_VALUE_LIMIT", 2)
+
+    def lock_is_free() -> bool:
+        with lock_path(tmp_path).open("r+b") as handle:
+            if not lock_file(handle, blocking=False):
+                return False
+            unlock_file(handle)
+            return True
+
+    @dataclass(eq=False)
+    class Source(Step[str]):
+        files: Attribute[Files]
+
+        def build(self, run: Run) -> str:
+            assert not lock_is_free()
+            text = source.read_text()
+            if text == "broken":
+                raise ValueError(text)
+            seen.append(text)
+            return text
+
+        def teardown(self, value: str) -> None:
+            cleaned.append(value)
+
+    @dataclass(eq=False)
+    class Consumer(Step[str]):
+        source: Attribute[Source]
+
+        def build(self, run: Run) -> str:
+            return run[self.source].upper()
+
+    @dataclass(eq=False)
+    class Web(Service):
+        code: Attribute[Consumer]
+        other: Attribute[Step[str]]
+
+        def build(self, run: Run) -> FakeDeployment:
+            return deployment
+
+        def serve(self, run: Run, value: FakeDeployment) -> None:
+            rebuild = run._rebuild
+            assert rebuild is not None
+            rebuild([self])
+            assert seen == ["independent", "old"]
+            assert lock_is_free()
+            source.write_text("new")
+            rebuild([self])
+            assert run[self.code] == "NEW"
+            assert lock_is_free()
+            assert cleaned == ["old"]
+            source.write_text("latest")
+            rebuild([self])
+            if bounded:
+                source.write_text("too many")
+                with pytest.raises(RoadieError, match="too many replaced build values"):
+                    rebuild([self])
+                assert run[self.code] == "LATEST"
+                assert cleaned == ["old", "too many"]
+            else:
+                assert cleaned == ["old"]
+            source.write_text("broken")
+            with pytest.raises(StepFailed, match="source failed: broken"):
+                rebuild([self])
+            assert lock_is_free()
+            assert run[self.code] == "LATEST"
+            assert not value.stopped
+            source.write_text("latest")
+
+    class Independent(Step[str]):
+        def build(self, run: Run) -> str:
+            seen.append("independent")
+            return "value"
+
+    reader = Source(Files(str(source)))
+    consumer = Consumer(reader)
+    independent = Independent()
+    web = Web(consumer, independent)
+    for name, step in (("source", reader), ("consumer", consumer), ("other", independent)):
+        step.name = step.variable = name
+    reader.base_dir = consumer.base_dir = independent.base_dir = web.base_dir = tmp_path
+    execute([independent, reader, consumer, web], root=tmp_path)
+    assert seen == ["independent", "old", "new", "latest", *(["too many"] if bounded else [])]
+    assert cleaned[-3:] == ["latest", "new", "old"]
+    assert deployment.stopped
+    assert "reused other" in capsys.readouterr().out
+    if not bounded:
+        assert execute([reader, consumer], root=tmp_path) == "LATEST"
+        assert "reused consumer" in capsys.readouterr().out
 
 
 # (spec) Plan order

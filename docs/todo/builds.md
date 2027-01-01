@@ -2377,7 +2377,7 @@ helpers, which is Niva's change.
   Decision 11's `RunningProcess` command and `Service.restart`, not yet called
   by a run. Tests: same arguments, environment, port and health path; a
   subclass's extra fields are kept; a port taken meanwhile fails.
-- [ ] **R20.5: Rebuild a service's changed inputs during a run.**
+- [x] **R20.5: Rebuild a service's changed inputs during a run.**
   Decisions 10 and 13, in the engine, not yet called by a run. Tests: an
   unchanged step is reused; a changed file rebuilds only what depends on it;
   a later run reuses the new record; services are left running; the lock is

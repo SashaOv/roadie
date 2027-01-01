@@ -9,6 +9,7 @@ import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from roadie.build.binary import Binary
@@ -79,8 +80,8 @@ class RustBinary(Binary):
 
     Run `cargo build --locked -p <package> --message-format=json` in the base
     directory, take the executable cargo reports for the package's binary
-    target, and copy it, keeping its mode, to the step's artifact (with `.exe`
-    on Windows). Fail with `cargo build --locked -p <package> produced no
+    target, and replace the step's artifact with a copy, keeping its mode
+    (with `.exe` on Windows). Fail with `cargo build --locked -p <package> produced no
     executable` when cargo reports none, and with `... produced multiple
     executables` when it reports several different ones.
     """
@@ -100,8 +101,11 @@ class RustBinary(Binary):
         )
         source = cargo_executable(completed.stdout, self.package.name)
         destination = run.artifact(self, executable_suffix())
-        shutil.copyfile(source, destination)
-        os.chmod(destination, source.stat().st_mode)
+        with TemporaryDirectory(dir=destination.parent) as scratch:
+            staged = Path(scratch) / destination.name
+            shutil.copyfile(source, staged)
+            os.chmod(staged, source.stat().st_mode)
+            staged.replace(destination)
         return destination
 
 
