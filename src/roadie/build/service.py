@@ -14,6 +14,7 @@ from roadie.engine.process import (
     OUTPUT_LINE_LIMIT,
     RunningProcess,
     command_context,
+    hold_interrupt,
     interrupt_requested,
     note_interrupt,
     request_stop,
@@ -437,7 +438,8 @@ def _service_exited(
 ) -> bool:
     for step, process in watching:
         try:
-            status = process.wait(timeout=0.1 / len(watching))
+            with hold_interrupt():
+                status = process.wait(timeout=0.1 / len(watching))
         except subprocess.TimeoutExpired:
             continue
         if interrupt_requested():

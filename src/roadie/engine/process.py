@@ -39,6 +39,8 @@ _inherit_stdin: ContextVar[bool] = ContextVar("roadie_inherit_stdin", default=Tr
 _tracked: dict[int, tuple[subprocess.Popen[Any], bool]] = {}
 _tracked_lock = threading.Lock()
 _interrupt = threading.Event()
+_holding_interrupt = False
+_held_interrupt = False
 _before_stop: Callable[[], None] | None = None
 
 _COMMAND_NAME_WORDS = 3
@@ -412,8 +414,8 @@ def _wait_for_ready(
     while True:
         if interrupt_requested():
             raise KeyboardInterrupt
-        is_ready = process.poll() is None and ready()
-        return_code = process.poll()
+        is_ready = _poll(process) is None and ready()
+        return_code = _poll(process)
         if return_code is not None:
             raise ServerExitedBeforeReady(process, return_code)
         if is_ready:
@@ -424,7 +426,8 @@ def _wait_for_ready(
         if remaining <= 0:
             raise SystemExit(f"{_process_name(process)} {timeout_message}")
         try:
-            process.wait(timeout=min(0.2, remaining))
+            with hold_interrupt():
+                process.wait(timeout=min(0.2, remaining))
         except subprocess.TimeoutExpired:
             pass
 
@@ -459,7 +462,7 @@ def command_context(*, inherit: bool) -> Generator[None]:
 
 @contextmanager
 def interrupt_on_terminate() -> Generator[None]:
-    """Route SIGTERM into the same cleanup path as Ctrl-C.
+    """Route SIGTERM into the same cleanup path as Ctrl-C, and let waits hold both.
 
     Python's default SIGTERM handler exits without unwinding, so a `kill` or a
     CI timeout skips every `finally` here and orphans both servers with their
@@ -469,14 +472,49 @@ def interrupt_on_terminate() -> Generator[None]:
     def raise_interrupt(_number: int, _frame: object) -> None:
         # Only raise, as Ctrl-C does: the code that catches it announces and stops.
         # Printing here fails when the signal arrives during another print.
+        global _held_interrupt
+        if _holding_interrupt:
+            _held_interrupt = True
+            return
         raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGTERM, raise_interrupt)
+    numbers = [signal.SIGTERM]
+    # A parent can leave SIGINT ignored, and a caller can handle it itself.
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        numbers.append(signal.SIGINT)
+    previous = {number: signal.signal(number, raise_interrupt) for number in numbers}
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
         reset_interrupt()
+
+
+@contextmanager
+def hold_interrupt() -> Generator[None]:
+    """Raise an interrupt that arrives in a short wait only when the wait ends.
+
+    `Popen` and `Event` waits take a lock. An exception that a signal raises
+    just after that leaves the lock held, and a later wait then never returns.
+    """
+    global _holding_interrupt, _held_interrupt
+    if _holding_interrupt or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _holding_interrupt = True
+    try:
+        yield
+    finally:
+        _holding_interrupt = False
+        if _held_interrupt:
+            _held_interrupt = False
+            raise KeyboardInterrupt
+
+
+def _poll(process: subprocess.Popen[Any]) -> int | None:
+    with hold_interrupt():
+        return process.poll()
 
 
 def wait_interruptibly(process: subprocess.Popen[Any]) -> int:
@@ -489,7 +527,8 @@ def wait_interruptibly(process: subprocess.Popen[Any]) -> int:
         if interrupt_requested():
             raise KeyboardInterrupt
         try:
-            return process.wait(timeout=0.1)
+            with hold_interrupt():
+                return process.wait(timeout=0.1)
         except subprocess.TimeoutExpired:
             pass
 
@@ -510,7 +549,8 @@ def interrupt_requested() -> bool:
 
 
 def wait_for_interrupt(timeout: float) -> bool:
-    return _interrupt.wait(timeout)
+    with hold_interrupt():
+        return _interrupt.wait(timeout)
 
 
 def reset_interrupt() -> None:

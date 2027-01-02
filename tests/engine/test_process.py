@@ -4,6 +4,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -391,3 +392,46 @@ def test_http_start_fails_when_the_process_exits_or_never_returns_200(ending: st
 def test_command_start_requires_a_directory() -> None:
     with pytest.raises(TypeError):
         processes.Command((sys.executable, "-c", "pass"))  # type: ignore[call-arg]
+
+
+class _InterruptedLock:
+    """Deliver a signal just after `Popen` takes its lock, before its `try`."""
+
+    def __init__(self, number: signal.Signals) -> None:
+        self._lock = threading.Lock()
+        self._number: signal.Signals | None = number
+
+    def acquire(self, blocking: bool = True) -> bool:
+        taken = self._lock.acquire(blocking)
+        number, self._number = self._number, None
+        if number is not None:
+            signal.raise_signal(number)
+        return taken
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+# (spec) Teardown
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_an_interrupt_during_a_wait_leaves_the_process_waitable(
+    number: signal.Signals, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        monkeypatch.setattr(process, "_waitpid_lock", _InterruptedLock(number))
+        with processes.interrupt_on_terminate():
+            with pytest.raises(KeyboardInterrupt):
+                processes.wait_interruptibly(process)
+            process.kill()
+            assert process.wait(timeout=10) != 0
+    finally:
+        process.kill()
+        signal.signal(signal.SIGINT, previous)
