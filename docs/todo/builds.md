@@ -2654,13 +2654,16 @@ stopped at its usage limit before any commit. Reviewed at `61ccdc8d`, tree
     served the old version without a word.
 - With the fixes, `TMPDIR=/var/tmp uv run roadie checks` gives 696 passed and 4
   skipped. CI has not run on them.
-- After the review (2027-01-02), R20.17's test failed once in a full run: a
-  stop by SIGTERM printed `interrupted` and never finished. The likely cause,
-  shown on `Popen` alone, is an interrupt raised just after `Popen.wait` takes
-  its lock, which leaves the lock held and the last `wait` blocked for good.
-  Ctrl-C has the same race, and it predates R20. An interrupt during a short
-  wait is now raised when the wait ends. A test delivers the signal at that
-  point and fails without the fix; 907 stops of a small stack then all ended.
+- After the review (2027-01-02), a stop by SIGTERM failed to end Roadie once in
+  a full local run and once in CI (53223878114). In CI the signal arrived inside
+  a weak reference's callback, where Python discards the `KeyboardInterrupt`
+  the handler raises, so the stop was lost. A second way, shown on `Popen` alone,
+  is an interrupt raised just after `Popen` takes its lock, which blocks a later
+  wait for good. Ctrl-C has both, and they predate R20. The handler now also
+  records the signal: short waits hold an interrupt until they end, and the next
+  wait raises one that was lost. A test for each fails without the fix.
+- CI runs on `main` after the extension: 53222974867 failed on macOS on two
+  tests that depended on the Python version, 53223878114 on the lost stop.
 - A build-file edit rebuilds every step that can be prepared, not only those it
   affects. The executor chose this because the code hash misses imported helper
   modules (Facts); R21 takes up both.

@@ -40,7 +40,7 @@ _tracked: dict[int, tuple[subprocess.Popen[Any], bool]] = {}
 _tracked_lock = threading.Lock()
 _interrupt = threading.Event()
 _holding_interrupt = False
-_held_interrupt = False
+_unhandled_interrupt = False
 _before_stop: Callable[[], None] | None = None
 
 _COMMAND_NAME_WORDS = 3
@@ -470,13 +470,14 @@ def interrupt_on_terminate() -> Generator[None]:
     """
 
     def raise_interrupt(_number: int, _frame: object) -> None:
-        # Only raise, as Ctrl-C does: the code that catches it announces and stops.
+        # Only record and raise: the code that catches it announces and stops.
         # Printing here fails when the signal arrives during another print.
-        global _held_interrupt
-        if _holding_interrupt:
-            _held_interrupt = True
-            return
-        raise KeyboardInterrupt
+        # Python discards an exception raised in a finalizer or a weak
+        # reference's callback, so the next wait raises from the record.
+        global _unhandled_interrupt
+        _unhandled_interrupt = True
+        if not _holding_interrupt:
+            raise KeyboardInterrupt
 
     numbers = [signal.SIGTERM]
     # A parent can leave SIGINT ignored, and a caller can handle it itself.
@@ -497,8 +498,9 @@ def hold_interrupt() -> Generator[None]:
 
     `Popen` and `Event` waits take a lock. An exception that a signal raises
     just after that leaves the lock held, and a later wait then never returns.
+    An earlier interrupt that nothing has handled is raised here too.
     """
-    global _holding_interrupt, _held_interrupt
+    global _holding_interrupt
     if _holding_interrupt or threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -507,9 +509,15 @@ def hold_interrupt() -> Generator[None]:
         yield
     finally:
         _holding_interrupt = False
-        if _held_interrupt:
-            _held_interrupt = False
-            raise KeyboardInterrupt
+        raise_unhandled_interrupt()
+
+
+def raise_unhandled_interrupt() -> None:
+    """Raise an interrupt that was held or discarded. Call it on the main thread."""
+    global _unhandled_interrupt
+    if _unhandled_interrupt:
+        _unhandled_interrupt = False
+        raise KeyboardInterrupt
 
 
 def _poll(process: subprocess.Popen[Any]) -> int | None:
@@ -554,6 +562,8 @@ def wait_for_interrupt(timeout: float) -> bool:
 
 
 def reset_interrupt() -> None:
+    global _unhandled_interrupt
+    _unhandled_interrupt = False
     _interrupt.clear()
 
 
@@ -567,6 +577,9 @@ def set_before_stop(callback: Callable[[], None] | None) -> Callable[[], None] |
 
 def note_interrupt() -> None:
     """Tell the active run that an interrupt has arrived, before anything is stopped."""
+    global _unhandled_interrupt
+    if threading.current_thread() is threading.main_thread():
+        _unhandled_interrupt = False
     callback = _before_stop
     if callback is not None:
         callback()

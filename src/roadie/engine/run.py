@@ -36,6 +36,7 @@ from roadie.engine.process import (
     command_context,
     interrupt_on_terminate,
     interrupt_requested,
+    raise_unhandled_interrupt,
     request_stop,
     reset_interrupt,
     set_before_stop,
@@ -374,7 +375,9 @@ class _Scheduler:
                     thread.start()
                 for thread in threads:
                     while thread.is_alive():
+                        # Not held: a program that Ctrl-C also reached must not end first.
                         thread.join(0.1)
+                        raise_unhandled_interrupt()
             except KeyboardInterrupt:
                 request_stop()
                 for thread in threads:

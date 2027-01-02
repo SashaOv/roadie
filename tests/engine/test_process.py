@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import urllib.request
+import weakref
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -435,4 +436,32 @@ def test_an_interrupt_during_a_wait_leaves_the_process_waitable(
             assert process.wait(timeout=10) != 0
     finally:
         process.kill()
+        signal.signal(signal.SIGINT, previous)
+
+
+# (spec) Teardown
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_an_interrupt_that_python_discards_still_ends_the_next_wait(number: signal.Signals) -> None:
+    class Collected:
+        pass
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        with processes.interrupt_on_terminate():
+            collected = Collected()
+            # Python ignores an exception raised in a weak reference's callback.
+            reference = weakref.ref(collected, lambda _: signal.raise_signal(number))
+            del collected
+            assert reference() is None
+            with pytest.raises(KeyboardInterrupt):
+                processes.wait_interruptibly(process)
+            assert process.poll() is None
+            # The interrupt is raised once, so the cleanup after it can wait.
+            with processes.hold_interrupt():
+                pass
+    finally:
+        process.kill()
+        process.wait()
         signal.signal(signal.SIGINT, previous)
