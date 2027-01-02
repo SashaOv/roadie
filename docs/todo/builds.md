@@ -2658,6 +2658,146 @@ stopped at its usage limit before any commit. Reviewed at `61ccdc8d`, tree
   affects. The executor chose this because the code hash misses imported helper
   modules (Facts); R21 takes up both.
 
+## R21: Roadie reruns exactly what an edit affects, and says why
+
+Status: planned, awaiting author checkpoint
+
+Set aside by the author on 2027-01-02 in favour of releasing 0.2.0. Recheck the
+Facts it rests on before approving it.
+
+**Improvement.** Editing a helper module reruns the steps that use it. Today a
+run reuses their old results without a word, in every kind of run. With that
+closed, an edit to `build.py` in a running stack rebuilds only what it affects,
+where today it rebuilds every step before the restart. Each step that builds
+says what changed, and `roadie --watch checks` reruns any result on save.
+
+**Decisions.** Names are proposed.
+
+Code a step calls:
+
+1. A step's code hash also covers the project modules its code imports,
+   directly or through other project modules. It starts from the modules that
+   define the classes of the step's hierarchy, as today. A project module is
+   one whose source file the project listing names (tracked, or untracked and
+   not ignored). Installed packages and the standard library are not followed.
+2. Imports are read from the source, including those inside functions, and
+   relative ones. Importing `a.b` also covers `a`, whose `__init__.py` runs. A
+   module that is not loaded yet is located without importing it.
+3. A module that cannot be read or parsed fails the step and names the file.
+4. Each module's source and imports are read once per run.
+5. A build file is followed like a module: a class defined in `build.py` reruns
+   when any project module `build.py` imports changes. A step of a
+   `roadie.build` class does not; what it gets from a helper is in its
+   attributes. This keeps the rule that a stale reuse is worse than a rerun
+   (confirmed 2026-10-31).
+6. Known limit, stated in the spec: a module loaded by name at run time, as
+   `importlib.import_module(name)` does, is not seen. A step declares such a
+   file as an input.
+7. Preparing a stack reuses recorded results as any run does, and no longer
+   rebuilds every step.
+8. Every step of a project that has helper modules may rerun once after the
+   upgrade, because its hash changes.
+9. The line for the requested service says `h for help` only when Roadie reads
+   commands; a watched stack without a terminal prints `(watching for changes,
+   Ctrl-C to stop)`. This corrects R20's decision 28.
+
+Why a step reruns:
+
+10. A step that builds because something changed prints the reason after its
+    name and arguments: `build api (niva/host.py changed)`. The reasons are
+    `<path> changed`, `<path> added` or `<path> removed` for project code and
+    declared files; `<name> changed` for an attribute, an environment variable
+    or an input that names no files; `<step> changed` for a dependency's
+    output; and `Roadie changed`. More than one prints the first and `and <n>
+    more`. A step with no earlier record, and one that is never reused, print
+    no reason.
+11. Values are never printed, so an environment variable's reason is its name
+    alone.
+12. A record keeps a digest per part of the fingerprint, and per file for code
+    and declared files. The fingerprint still decides reuse; the parts only
+    explain it. A record without parts reruns the step once, without a reason.
+    The size on Niva is measured before approval; if naming files costs too
+    much, the reason names the input instead.
+13. `--dry` and `--report` give the same reasons.
+
+Rerunning on save:
+
+14. `roadie --watch [results]` runs the results, prints `waiting for changes
+    (Ctrl-C to stop)`, and runs them again after each change. The run lock is
+    free while it waits. Each run is an ordinary run: unaffected steps are
+    reused, and a failed run does not end the watch.
+15. It watches the declared files of every step of the plan and the Python
+    files the run loaded, as R20's decisions 29 to 31 do. A file saved during a
+    run is seen after that run, which is not stopped.
+16. When a loaded Python file changed, Roadie replaces itself as R20's decision
+    25 does, without preparing first, since nothing is being served. A build
+    file that fails to load prints the failure and waits for a change.
+17. Ctrl-C while waiting exits 0 when the last run succeeded and 1 otherwise.
+18. `--watch` refuses a requested service, which has `restart_on_save`; a
+    requested step that asks the user or is never reused, such as `Release`, so
+    a save cannot repeat it; and `--dry`, `--clean`, `--list` and `--summary`.
+    `--report` gets one run per rerun.
+
+Not in this build: stopping a run when a file is saved during it; restarting
+services that depend on a restarted one; tracing reads of Roadie's own process
+in `--enforce`; Windows; and Niva's changes.
+
+**Acceptance check.**
+
+- `TMPDIR=/var/tmp uv run roadie checks` passes here before the push.
+- CI passes on `ubuntu-latest` and `macos-latest`: the live clause.
+- The scenarios of R21.4 and R21.9 pass as part of the suite.
+
+**Author actions at completion.** None beyond the grant below.
+
+- Grant: the executor pushes `main` after R21.9, once the local checks pass, and
+  pushes `R21: Fix` commits for a failing CI clause, up to three CI runs.
+  AUTHOR:
+
+### Patches
+
+- [ ] **R21.1: Find the project modules a module imports**
+  Decisions 1 to 4, in the engine, not yet called by a run. Tests: plain, `from`,
+  relative and in-function imports; a package's `__init__.py`; a cycle; a module
+  not loaded, which stays unloaded; an ignored, an installed and a standard
+  module; a syntax error.
+- [ ] **R21.2: Cover imported project modules in the code hash**
+  Decisions 1, 5 and 6, with the spec. Tests: an edit to a helper, and to a
+  helper's helper, reruns the step that uses it and no other; a step of a
+  `roadie.build` class is still reused; the hash is the same from another
+  checkout path.
+- [ ] **R21.3: Reuse unaffected steps when a build file changes**
+  Decision 7, with the spec. Tests: an edit to one setting rebuilds only its
+  step; an edited helper rebuilds its users; `--enforce` still builds all.
+- [ ] **R21.4: Edit a helper under a running stack through the CLI**
+  A test runs the real `roadie` on a temporary project whose `api` depends on a
+  step that calls a helper module and on one that does not. Nothing is typed.
+  Saving the helper restarts the stack with the new output, and the other step
+  is reused. Decision 9's line is checked there.
+- [ ] **R21.5: Record the parts of a fingerprint**
+  Decision 12, with the spec's Records section. Tests: each part's digest
+  changes with that part alone; the fingerprint is unchanged by recording them;
+  a record of the previous version reruns the step; no value is stored in
+  clear.
+- [ ] **R21.6: Say why a step reruns**
+  Decisions 10, 11 and 13, with the spec. Tests: each reason; several at once;
+  no record; a step that is never reused; `--dry`; the report; an environment
+  value never appears in the output.
+- [ ] **R21.7: Rerun results on save**
+  Decisions 14, 15, 17 and 18, with the spec's Command line. Tests: only
+  affected steps rerun; a failed run, then a fix; a save during a run; the lock
+  is free while waiting; Ctrl-C in a run and while waiting; each refusal.
+- [ ] **R21.8: Load edited build files while watching**
+  Decision 16, with the spec. Tests: an edited setting, step class and helper
+  take effect; a syntax error, then a fix; the PID is kept.
+- [ ] **R21.9: Watch checks through the CLI**
+  A test runs the real `roadie --watch checks` on a temporary project with two
+  checks. Saving one check's input reruns it alone and names the file; a broken
+  save fails and a fix passes; an edit to `build.py` takes effect; Ctrl-C exits
+  0.
+
+**Builder log.** `~/.local/state/onespec/roadie-f230d5b2/R21.build.log`
+
 ## Backlog
 
 See [backlog.md](backlog.md).
