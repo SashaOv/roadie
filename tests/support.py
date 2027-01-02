@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from roadie import cli
-from roadie.build import Attribute, File, Service, Step
+from roadie.build import Attribute, File, Service, Step, available_port
 from roadie.engine.graph import load
 from roadie.engine.run import Run
 from roadie.engine.run import execute as _execute
@@ -111,13 +111,32 @@ def run_roadie(
     )
 
 
+def start_one_server(root: Path) -> None:
+    """Load what Python imports for the first server, so a probe does not count it."""
+
+    class Warm(Step[None]):
+        def build(self, run: Run) -> None:
+            port = available_port()
+            self._start_cmd(
+                sys.executable, "-c",
+                f"import socket; s = socket.create_server(('127.0.0.1', {port})); s.accept()",
+                port=port,
+            ).stop()
+
+    step = Warm()
+    step.name = "warm"
+    execute([step], root=root, jobs=2)
+
+
 def run_output_memory_probe(source: Path, probe: str, root: Path, *numbers: int) -> None:
     # tracemalloc includes interpreter-wide allocations. Earlier tests can fill
     # CPython's intern table until a path lookup resizes it during the probe.
     script = (
         "import runpy, sys\n"
         "from pathlib import Path\n"
+        "import support\n"
         "source, probe, root, *numbers = sys.argv[1:]\n"
+        "support.start_one_server(Path(root))\n"
         "runpy.run_path(source)[probe](Path(root), *map(int, numbers))\n"
     )
     with tempfile.TemporaryFile() as errors:

@@ -428,8 +428,9 @@ def test_an_interrupt_during_a_wait_leaves_the_process_waitable(
     try:
         monkeypatch.setattr(process, "_waitpid_lock", _InterruptedLock(number))
         with processes.interrupt_on_terminate():
-            with pytest.raises(KeyboardInterrupt):
-                processes.wait_interruptibly(process)
+            # `poll` takes the lock on every Python version; 3.15's timed `wait` may not.
+            with pytest.raises(KeyboardInterrupt), processes.hold_interrupt():
+                process.poll()
             process.kill()
             assert process.wait(timeout=10) != 0
     finally:
